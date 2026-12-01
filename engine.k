@@ -323,9 +323,18 @@ fn program_up(pi: i64) -> bool {
         if workers[i].removed || workers[i].prog != pi { continue; }
         any = true;
         let s = workers[i].state;
-        if s != ST_STARTING && s != ST_RUNNING && s != ST_HEALTHY { return false; }
+        // STARTING has not yet survived startsecs, so it does not satisfy depends_on.
+        if s != ST_RUNNING && s != ST_HEALTHY { return false; }
     }
     return any;
+}
+
+fn program_starting(pi: i64) -> bool {
+    for i in workers.len {
+        if workers[i].removed || workers[i].prog != pi { continue; }
+        if workers[i].state == ST_STARTING { return true; }
+    }
+    return false;
 }
 
 fn deps_ready(pi: i64) -> bool {
@@ -338,6 +347,42 @@ fn deps_ready(pi: i64) -> bool {
         d += 1;
     }
     return true;
+}
+
+fn deps_pending(pi: i64) -> bool {
+    var d = 0;
+    while d < programs[pi].ndeps {
+        var nm: u8[>..] = [];
+        if !nth_cstr(str_get(programs[pi].deps_nul), d, nm) { return false; }
+        let di = find_program(nm);
+        if di >= 0 && !program_up(di) && program_starting(di) { return true; }
+        d += 1;
+    }
+    return false;
+}
+
+fn await_deps(pi: i64) -> bool {
+    if programs[pi].ndeps == 0 || deps_ready(pi) { return true; }
+    var max_secs: i64 = 1;
+    var d = 0;
+    while d < programs[pi].ndeps {
+        var nm: u8[>..] = [];
+        if !nth_cstr(str_get(programs[pi].deps_nul), d, nm) { return false; }
+        let di = find_program(nm);
+        if di >= 0 {
+            let s = programs[di].startsecs + 2;
+            if s > max_secs { max_secs = s; }
+        }
+        d += 1;
+    }
+    let deadline = clock_ns() + max_secs * 1000000000;
+    loop {
+        if deps_ready(pi) { return true; }
+        if !deps_pending(pi) { return false; }
+        if clock_ns() >= deadline { return false; }
+        tick();
+        sleep_ms(20);
+    }
 }
 
 fn launch(wi: i64, reset: bool) -> bool {
@@ -411,11 +456,11 @@ fn launch_program(pi: i64, reset: bool) -> bool {
         set_err("program is gone");
         return false;
     }
-    ensure_workers(pi);
-    if !deps_ready(pi) {
+    if !await_deps(pi) {
         set_err(str("dependency of ", str_get(programs[pi].name), " is not running"));
         return false;
     }
+    ensure_workers(pi);
     var ok = true;
     for wi in workers.len {
         if workers[wi].removed || workers[wi].prog != pi { continue; }
@@ -451,7 +496,7 @@ fn tick() {
                 let limit = programs[pi].stopsecs;
                 if now - workers[wi].stop_req_ns >= limit * 1000000000 { proc_kill(workers[wi].proc_id, 9); }
             } else if workers[wi].state == ST_STARTING {
-                if now - workers[wi].started_ns >= programs[pi].startsecs * 1000000000 {
+                if now - workers[wi].started_ns >= programs[pi].startsecs * 1000000000 && deps_ready(pi) {
                     workers[wi].state = ST_RUNNING;
                     fire_event("RUNNING", pi, wi, 0);
                     if !workers[wi].posted_start {
@@ -481,9 +526,9 @@ fn tick() {
                 }
             }
         } else if workers[wi].state == ST_BACKOFF && now >= workers[wi].started_ns {
-            launch(wi, false);
+            if deps_ready(pi) { launch(wi, false); }
         } else if programs[pi].every_secs > 0 && (workers[wi].state == ST_STOPPED || workers[wi].state == ST_EXITED) && workers[wi].next_run_ns > 0 && now >= workers[wi].next_run_ns {
-            launch(wi, false);
+            if deps_ready(pi) { launch(wi, false); }
         }
     }
 }

@@ -173,6 +173,53 @@ fn check_engine() {
     kpm::engine_reset();
     kpm::reset_config();
     kpm::buf_set(kpm::root_dir, root);
+    let held = add_cmd("db", "/bin/sleep");
+    kpm::str_append_cstr(kpm::programs[held].args_nul, "30");
+    kpm::programs[held].nargs = 1;
+    kpm::programs[held].startsecs = 1;
+    let held_web = add_cmd("web", "/bin/sleep");
+    kpm::str_append_cstr(kpm::programs[held_web].args_nul, "30");
+    kpm::programs[held_web].nargs = 1;
+    kpm::programs[held_web].startsecs = 0;
+    kpm::str_append_cstr(kpm::programs[held_web].deps_nul, "db");
+    kpm::programs[held_web].ndeps = 1;
+    let held_up = kpm::do_start_target("web");
+    if !held_up { write_stderr(kpm::last_error); write_stderr("\n"); }
+    expect(held_up, "start web after db survives startsecs");
+    expect(state_of("db") == kpm::ST_RUNNING, "db running after startsecs");
+    expect(state_of("web") == kpm::ST_RUNNING, "web running after db");
+    expect(kpm::do_stop_target("db"), "stop held db and web");
+    expect(proc_of("db") <= 0 && proc_of("web") <= 0, "held sleeps are gone");
+
+    kpm::engine_reset();
+    kpm::reset_config();
+    kpm::buf_set(kpm::root_dir, root);
+    let early = add_cmd("db", "/bin/sh");
+    kpm::str_append_cstr(kpm::programs[early].args_nul, "-c");
+    kpm::str_append_cstr(kpm::programs[early].args_nul, "sleep 0.2; exit 1");
+    kpm::programs[early].nargs = 2;
+    kpm::programs[early].startsecs = 1;
+    let early_web = add_cmd("web", "/bin/sleep");
+    kpm::str_append_cstr(kpm::programs[early_web].args_nul, "30");
+    kpm::programs[early_web].nargs = 1;
+    kpm::programs[early_web].startsecs = 1;
+    kpm::str_append_cstr(kpm::programs[early_web].deps_nul, "db");
+    kpm::programs[early_web].ndeps = 1;
+    kpm::do_start_target("web");
+    var race = 0;
+    while race < 80 {
+        kpm::tick();
+        sleep_ms(20);
+        race += 1;
+    }
+    expect(state_of("web") != kpm::ST_RUNNING && state_of("web") != kpm::ST_HEALTHY, "web not running before db stayed up");
+    expect(state_of("web") != kpm::ST_STARTING, "web not starting before db stayed up");
+    expect(proc_of("web") <= 0, "web was not spawned");
+    expect(state_of("db") != kpm::ST_RUNNING && state_of("db") != kpm::ST_HEALTHY, "db never stayed up");
+    kpm::engine_reset();
+
+    kpm::reset_config();
+    kpm::buf_set(kpm::root_dir, root);
     kpm::cfg_flap_threshold = 3;
     kpm::cfg_flap_window = 60;
     let flap = add_cmd("flap", "/bin/sh");

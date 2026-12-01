@@ -10,7 +10,7 @@ kpm 是用 K 写成的进程管理器，对标 [schiplat/super](https://github.c
 |---|---|
 | 单二进制里的 `superd` 与 `super` | `kpm daemon` 与 `kpm` |
 | TOML 或 REST | `kpm.json`，以及 TCP 上的一行 JSON |
-| `depends_on`、按优先级的启动顺序 | 有。启动带上依赖，停止带上依赖它的程序 |
+| `depends_on`、按优先级的启动顺序 | 有。启动带上依赖，停止带上依赖它的程序。依赖要先到 `RUNNING` 或 `HEALTHY`（过了 `startsecs`），还在 `STARTING` 时不会拉起下游 |
 | `numprocs`、`process_name`、`SUPER_PROCESS_NUM` | 有。模板是 `{name}` `{num}` `{total}` `{group}`，环境变量是 `KPM_*` |
 | `autorestart`：`unexpected` / `true` / `false` | 有。信号死亡是 `128+信号`，算作意外退出 |
 | `exitcodes`、`startsecs`、`stopsecs` | 有。未写 `startsecs` 时默认 1 秒（Super 默认 10） |
