@@ -1,0 +1,713 @@
+// kpm command line. Process commands talk to the daemon. Config commands edit kpm.json.
+
+import std;
+import os;
+import json;
+import net;
+import .util;
+import .model;
+import .engine;
+import .server;
+
+namespace kpm;
+
+var opt_root: u8[>..] = [];
+var opt_server: u8[>..] = [];
+var opt_token: u8[>..] = [];
+var opt_json: bool = false;
+var cli_buf: u8[>..] = [];
+var cli_at: i64[>..] = [];
+var cli_n: i64[>..] = [];
+
+fn load_cli_args() {
+    let all = args();
+    for i in all.len {
+        cli_at.push(cli_buf.len);
+        cli_n.push(all[i].len);
+        cli_buf.append(all[i]);
+    }
+}
+
+fn cli_arg(i: i64) -> u8[:] { return cli_buf[cli_at[i]..cli_at[i] + cli_n[i]]; }
+
+fn say_err(msg: u8[:]) {
+    write_stderr("kpm: ");
+    write_stderr(msg);
+    if msg.len == 0 || msg[msg.len - 1] != '\n' { write_stderr("\n"); }
+    flush_stderr();
+}
+
+fn usage() {
+    write_stderr("kpm 0.1.0 — process manager\n");
+    write_stderr("usage: kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] COMMAND\n");
+    write_stderr("  daemon                         run the supervisor\n");
+    write_stderr("  check                          load config and print the start order\n");
+    write_stderr("  doctor                         report config, token, and daemon health\n");
+    write_stderr("  list|ls                        list processes\n");
+    write_stderr("  add [flags] [--] COMMAND...    add a program\n");
+    write_stderr("  update NAME [flags] [--] [COMMAND...]\n");
+    write_stderr("  start|stop|restart TARGET      TARGET is a program, worker, @group, or all\n");
+    write_stderr("  remove|rm TARGET\n");
+    write_stderr("  logs TARGET [--tail N]\n");
+    write_stderr("  info [TARGET]\n");
+    write_stderr("  status                         daemon pid, port, and version\n");
+    write_stderr("  reload                         reload kpm.json while no child is live\n");
+    write_stderr("  shutdown\n");
+    write_stderr("  import supervisor FILE [--dry-run] [--replace]\n");
+    write_stderr("  version\n");
+    flush_stderr();
+}
+
+fn apply_root() -> bool {
+    if opt_root.len > 0 { buf_set(root_dir, opt_root); }
+    else { default_root(root_dir); }
+    if !mkdir_p(root_dir) { say_err("cannot create the root directory"); return false; }
+    var run: u8[>..] = [];
+    path_join(run, root_dir, "run");
+    if !mkdir_p(run) { say_err("cannot create the run directory"); return false; }
+    return true;
+}
+
+fn ensure_config() -> bool {
+    var path: u8[>..] = [];
+    config_path(path);
+    if !file_exists(path) {
+        reset_config();
+        if !save_config() { say_err("cannot write kpm.json"); return false; }
+        return true;
+    }
+    var err: u8[>..] = [];
+    if !load_config_file(err) { say_err(err); return false; }
+    return true;
+}
+
+fn prepare_token() -> bool {
+    if opt_server.len > 0 { return true; }
+    if !ensure_config() { return false; }
+    if opt_token.len == 0 { buf_set(opt_token, cfg_token); }
+    return true;
+}
+
+fn parse_server(host: u8[>..]&, port: i64&) -> bool {
+    var colon = -1;
+    for i in opt_server.len { if opt_server[i] == ':' { colon = i; } }
+    if colon <= 0 { say_err("--server needs HOST:PORT"); return false; }
+    host.clear();
+    host.append(opt_server[..colon]);
+    let p, ok = parse_i64(opt_server[colon + 1..]);
+    if !ok || p <= 0 || p > 65535 { say_err("bad --server port"); return false; }
+    port = p;
+    return true;
+}
+
+fn resolve_client(host: u8[>..]&, port: i64&) -> bool {
+    if opt_server.len > 0 { return parse_server(host, port); }
+    if !ensure_config() { return false; }
+    if opt_token.len == 0 { buf_set(opt_token, cfg_token); }
+    host.clear();
+    host.append(cfg_host);
+    if cfg_port != 0 { port = cfg_port; return true; }
+    let p = read_port_file();
+    if p <= 0 { say_err("daemon port is unknown"); return false; }
+    port = p;
+    return true;
+}
+
+fn try_probe() -> bool {
+    if opt_server.len > 0 {
+        var host: u8[>..] = [];
+        var port: i64 = 0;
+        if !parse_server(host, port) { return false; }
+        return probe_tcp(host, port);
+    }
+    if cfg_port != 0 { return probe_tcp(cfg_host, cfg_port); }
+    let p = read_port_file();
+    if p <= 0 { return false; }
+    return probe_tcp(cfg_host, p);
+}
+
+fn print_text_field(line: u8[:], want: u8[:]) {
+    var r = json::reader(line);
+    var scratch: u8[>..] = [];
+    var found = false;
+    json::each_member(r) { key =>
+        if key == want {
+            let s = json::read_string(r, scratch);
+            write_stdout(s);
+            if s.len == 0 || s[s.len - 1] != '\n' { write_stdout("\n"); }
+            found = true;
+        } else { json::skip(r); }
+    };
+    if !found { write_stdout(line); write_stdout("\n"); }
+    flush_stdout();
+}
+
+fn print_table(line: u8[:]) {
+    var r = json::reader(line);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { key =>
+        if key == "workers" {
+            write_stdout("NAME                 STATE      RESTARTS  EXIT  HEALTHY\n");
+            json::each_element(r) {
+                var name: u8[>..] = [];
+                var state: u8[>..] = [];
+                var restarts: i64 = 0;
+                var exitc: i64 = 0;
+                var healthy = false;
+                json::each_member(r) { k =>
+                    if k == "name" {
+                        let s = json::read_string(r, scratch);
+                        name.clear();
+                        name.append(s);
+                    } else if k == "state" {
+                        let s = json::read_string(r, scratch);
+                        state.clear();
+                        state.append(s);
+                    } else if k == "restarts" { restarts = json::read_int(r); }
+                    else if k == "exit" { exitc = json::read_int(r); }
+                    else if k == "healthy" { healthy = json::read_bool(r); }
+                    else { json::skip(r); }
+                };
+                write_stdout(name);
+                write_stdout("  ");
+                write_stdout(state);
+                write_stdout("  ");
+                write_stdout(str(restarts));
+                write_stdout("  ");
+                write_stdout(str(exitc));
+                write_stdout("  ");
+                if healthy { write_stdout("yes\n"); } else { write_stdout("no\n"); }
+            };
+        } else { json::skip(r); }
+    };
+    flush_stdout();
+}
+
+fn show_reply(line: u8[:], table: bool) -> i64 {
+    let ok = starts_with(trim(line), "{\"ok\":true");
+    if opt_json {
+        write_stdout(line);
+        if line.len == 0 || line[line.len - 1] != '\n' { write_stdout("\n"); }
+        flush_stdout();
+        if ok { return 0; }
+        return 1;
+    }
+    if !ok { say_err(trim(line)); return 1; }
+    if table { print_table(line); return 0; }
+    if contains_text(line, "\"text\":") { print_text_field(line, "text"); return 0; }
+    if contains_text(line, "\"message\":") { print_text_field(line, "message"); return 0; }
+    write_stdout("ok\n");
+    flush_stdout();
+    return 0;
+}
+
+fn rpc_body(body: u8[:], table: bool) -> i64 {
+    var host: u8[>..] = [];
+    var port: i64 = 0;
+    if !resolve_client(host, port) { return 1; }
+    let sock = net::connect_tcp(host, port as i32, 2000);
+    if sock <= 0 { say_err("daemon is not running"); return 1; }
+    net::set_timeout(sock, 60000, 60000);
+    var line: u8[>..] = [];
+    line.append(body);
+    if line.len == 0 || line[line.len - 1] != '\n' { line.push('\n'); }
+    if !net::write_all(sock, line) {
+        net::close(sock);
+        say_err("write to daemon failed");
+        return 1;
+    }
+    var reply: u8[>..] = [];
+    if !read_request(sock, reply) {
+        net::close(sock);
+        say_err("no reply from daemon");
+        return 1;
+    }
+    net::close(sock);
+    return show_reply(reply, table);
+}
+
+fn rpc_simple(cmd: u8[:], target: u8[:], tail: i64, table: bool) -> i64 {
+    if !prepare_token() { return 1; }
+    var body: u8[>..] = [];
+    body.append("{\"cmd\":");
+    json_string(body, cmd);
+    body.append(",\"token\":");
+    json_string(body, opt_token);
+    if target.len > 0 {
+        body.append(",\"target\":");
+        json_string(body, target);
+    }
+    if cmd == "logs" {
+        body.append(",\"tail\":");
+        body.append(str(tail));
+    }
+    body.push('}');
+    return rpc_body(body, table);
+}
+
+fn compact_json(src: u8[:], out: u8[>..]&) {
+    out.clear();
+    var in_str = false;
+    var esc = false;
+    for i in src.len {
+        let c = src[i];
+        if in_str {
+            out.push(c);
+            if esc { esc = false; }
+            else if c == '\\' { esc = true; }
+            else if c == '"' { in_str = false; }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            out.push(c);
+        }
+    }
+}
+
+fn rpc_program(cmd: u8[:], target: u8[:], pi: i64) -> i64 {
+    var pretty: u8[>..] = [];
+    emit_program(pretty, programs[pi]);
+    var compact: u8[>..] = [];
+    compact_json(pretty, compact);
+    var body: u8[>..] = [];
+    body.append("{\"cmd\":");
+    json_string(body, cmd);
+    body.append(",\"token\":");
+    json_string(body, opt_token);
+    if target.len > 0 {
+        body.append(",\"target\":");
+        json_string(body, target);
+    }
+    body.append(",\"program\":");
+    body.append(compact);
+    body.push('}');
+    return rpc_body(body, false);
+}
+
+fn next_val(i: i64&, out: u8[>..]&) -> bool {
+    if i + 1 >= cli_n.len { say_err("missing a value for a flag"); return false; }
+    i += 1;
+    out.clear();
+    out.append(cli_arg(i));
+    return true;
+}
+
+fn basename(path: u8[:], out: u8[>..]&) {
+    var i = path.len;
+    while i > 0 && path[i - 1] != '/' { i -= 1; }
+    out.clear();
+    out.append(path[i..]);
+}
+
+fn set_exitcodes(pi: i64, value: u8[:]) -> bool {
+    programs[pi].nexit = 0;
+    let parts = split(value, ',');
+    for part in parts {
+        let piece = trim(part);
+        if piece.len == 0 { continue; }
+        let v, ok = parse_i64(piece);
+        if !ok || programs[pi].nexit >= 8 { say_err("bad --exitcodes"); return false; }
+        programs[pi].exitcodes[programs[pi].nexit] = v;
+        programs[pi].nexit += 1;
+    }
+    if programs[pi].nexit < 1 { say_err("bad --exitcodes"); return false; }
+    return true;
+}
+
+fn parse_program_flags(i0: i64, pi: i64, need_command: bool) -> bool {
+    var i = i0;
+    while i < cli_n.len {
+        let a = cli_arg(i);
+        if a == "--" { i += 1; break; }
+        if !starts_with(a, "--") { break; }
+        if a == "--name" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].name, v);
+        } else if a == "--cwd" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].cwd, v);
+        } else if a == "--env" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_append_cstr(programs[pi].env_nul, v);
+        } else if a == "--autostart" { programs[pi].autostart = true; }
+        else if a == "--no-autostart" { programs[pi].autostart = false; }
+        else if a == "--autorestart" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            if same_word(v, "true") { programs[pi].autorestart = POLICY_TRUE; }
+            else if same_word(v, "false") { programs[pi].autorestart = POLICY_FALSE; }
+            else if same_word(v, "unexpected") { programs[pi].autorestart = POLICY_UNEXPECTED; }
+            else { say_err("autorestart is unexpected, true, or false"); return false; }
+        } else if a == "--exitcodes" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            if !set_exitcodes(pi, v) { return false; }
+        } else if a == "--startsecs" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --startsecs"); return false; }
+            programs[pi].startsecs = n;
+        } else if a == "--stopsecs" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --stopsecs"); return false; }
+            programs[pi].stopsecs = n;
+        } else if a == "--numprocs" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --numprocs"); return false; }
+            programs[pi].numprocs = n;
+        } else if a == "--process-name" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            normalize_template(v, programs[pi].process_name);
+        } else if a == "--group" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].group, v);
+        } else if a == "--depends" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_append_cstr(programs[pi].deps_nul, v);
+            programs[pi].ndeps += 1;
+        } else if a == "--pre-start" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].pre_start, v);
+        } else if a == "--post-start" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].post_start, v);
+        } else if a == "--post-stop" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].post_stop, v);
+        } else if a == "--every-secs" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --every-secs"); return false; }
+            programs[pi].every_secs = n;
+        } else if a == "--health-cmd" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].health_cmd, v);
+        } else if a == "--health-every" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --health-every"); return false; }
+            programs[pi].health_every = n;
+        } else if a == "--backoff-ms" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --backoff-ms"); return false; }
+            programs[pi].backoff_ms = n;
+        } else if a == "--retry-limit" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --retry-limit"); return false; }
+            programs[pi].retry_limit = n;
+        } else if a == "--priority" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            let n, ok = parse_i64(v);
+            if !ok { say_err("bad --priority"); return false; }
+            programs[pi].priority = n;
+        } else if a == "--user" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return false; }
+            str_set(programs[pi].user_name, v);
+        } else { say_err(str("unknown flag ", a)); return false; }
+        i += 1;
+    }
+    if i < cli_n.len {
+        str_set(programs[pi].command, cli_arg(i));
+        i += 1;
+        str_clear(programs[pi].args_nul);
+        programs[pi].nargs = 0;
+        while i < cli_n.len {
+            str_append_cstr(programs[pi].args_nul, cli_arg(i));
+            programs[pi].nargs += 1;
+            i += 1;
+        }
+    }
+    if need_command && programs[pi].command.n == 0 { say_err("missing the command"); return false; }
+    if programs[pi].name.n == 0 && programs[pi].command.n > 0 {
+        var base: u8[>..] = [];
+        basename(str_get(programs[pi].command), base);
+        str_set(programs[pi].name, base);
+    }
+    if !valid_name(str_get(programs[pi].name)) { say_err("program name is missing or invalid"); return false; }
+    return true;
+}
+
+fn cmd_add(i0: i64) -> i64 {
+    if !prepare_token() { return 1; }
+    programs.push(blank_program());
+    let pi = programs.len - 1;
+    if !parse_program_flags(i0, pi, true) {
+        programs[pi].removed = true;
+        compact_config();
+        return 2;
+    }
+    if !validate_programs(last_error) {
+        say_err(last_error);
+        programs[pi].removed = true;
+        compact_config();
+        return 1;
+    }
+    if try_probe() { return rpc_program("add", "", pi); }
+    if !save_config() { say_err("cannot save config"); return 1; }
+    write_stdout("added ");
+    write_stdout(str_get(programs[pi].name));
+    write_stdout("\n");
+    flush_stdout();
+    return 0;
+}
+
+fn cmd_update(i0: i64) -> i64 {
+    if i0 >= cli_n.len { say_err("missing the program name"); return 2; }
+    var name: u8[>..] = [];
+    name.append(cli_arg(i0));
+    if !prepare_token() { return 1; }
+    let dest = find_program(name);
+    if dest < 0 { say_err(str("unknown program ", name)); return 1; }
+    programs.push(blank_program());
+    let pi = programs.len - 1;
+    copy_program(programs[pi], programs[dest]);
+    if !parse_program_flags(i0 + 1, pi, false) {
+        programs[pi].removed = true;
+        compact_config();
+        return 2;
+    }
+    str_set(programs[pi].name, name);
+    if !validate_programs(last_error) {
+        say_err(last_error);
+        programs[pi].removed = true;
+        compact_config();
+        return 1;
+    }
+    if try_probe() { return rpc_program("update", name, pi); }
+    copy_program(programs[dest], programs[pi]);
+    programs[pi].removed = true;
+    compact_config();
+    if !save_config() { say_err("cannot save config"); return 1; }
+    write_stdout("saved; restart to apply\n");
+    flush_stdout();
+    return 0;
+}
+
+fn take_target(i0: i64, target: u8[>..]&) -> bool {
+    if i0 >= cli_n.len { say_err("missing a target"); return false; }
+    target.clear();
+    target.append(cli_arg(i0));
+    return true;
+}
+
+fn cmd_check() -> i64 {
+    if !ensure_config() { return 1; }
+    var seeds: i64[>..<] = [];
+    collect_seeds("all", seeds);
+    var order: i64[>..<] = [];
+    var err: u8[>..] = [];
+    if !order_programs(seeds, false, order, err) { say_err(err); return 1; }
+    for n in order.len {
+        write_stdout(str_get(programs[order[n]].name));
+        write_stdout("\n");
+    }
+    flush_stdout();
+    return 0;
+}
+
+fn cmd_doctor() -> i64 {
+    if !ensure_config() { return 1; }
+    write_stdout("config: ok\n");
+    write_stdout("listen: ");
+    write_stdout(cfg_host);
+    write_stdout(":");
+    write_stdout(str(cfg_port));
+    write_stdout("\n");
+    if cfg_token.len > 0 { write_stdout("token: set\n"); }
+    else { write_stdout("token: empty\n"); }
+    if !loopback_host(cfg_host) && cfg_token.len == 0 {
+        write_stdout("warning: non-loopback listen without a token\n");
+    }
+    if try_probe() { write_stdout("daemon: running\n"); }
+    else {
+        var pidp: u8[>..] = [];
+        run_path("kpm.pid", pidp);
+        if file_exists(pidp) { write_stdout("daemon: stale pid; the next start takes over\n"); }
+        else { write_stdout("daemon: not running\n"); }
+    }
+    write_stdout("programs: ");
+    write_stdout(str(count_live_programs()));
+    write_stdout("\n");
+    flush_stdout();
+    return 0;
+}
+
+fn cmd_import(i0: i64) -> i64 {
+    var i = i0;
+    if i >= cli_n.len || cli_arg(i) != "supervisor" {
+        say_err("usage: kpm import supervisor FILE [--dry-run] [--replace]");
+        return 2;
+    }
+    i += 1;
+    var file: u8[>..] = [];
+    var dry = false;
+    var replace = false;
+    while i < cli_n.len {
+        let a = cli_arg(i);
+        if a == "--dry-run" { dry = true; }
+        else if a == "--replace" { replace = true; }
+        else if starts_with(a, "--") { say_err(str("unknown flag ", a)); return 2; }
+        else if file.len > 0 { say_err("one supervisor file"); return 2; }
+        else { file.append(a); }
+        i += 1;
+    }
+    if file.len == 0 { say_err("missing the supervisor file"); return 2; }
+    if !ensure_config() { return 1; }
+    var src: u8[>..] = [];
+    if !read_file(file, src) { say_err("cannot read the supervisor file"); return 1; }
+    var err: u8[>..] = [];
+    let n = import_ini_text(src, replace, err);
+    if n < 0 { say_err(err); return 1; }
+    if dry {
+        var body: u8[>..] = [];
+        write_config(body);
+        write_stdout(body);
+        flush_stdout();
+        return 0;
+    }
+    if !save_config() { say_err("cannot save config"); return 1; }
+    write_stdout(str("imported ", n, " programs\n"));
+    if try_probe() {
+        write_stdout("daemon is running; stop it and run kpm reload\n");
+    }
+    flush_stdout();
+    return 0;
+}
+
+fn main_cli() -> i64 {
+    load_cli_args();
+    if cli_n.len < 2 { usage(); return 2; }
+    var i: i64 = 1;
+    while i < cli_n.len {
+        let a = cli_arg(i);
+        if a == "--root" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return 2; }
+            buf_set(opt_root, v);
+        } else if a == "--server" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return 2; }
+            buf_set(opt_server, v);
+        } else if a == "--token" {
+            var v: u8[>..] = [];
+            if !next_val(i, v) { return 2; }
+            buf_set(opt_token, v);
+        } else if a == "--json" { opt_json = true; }
+        else if a == "--help" || a == "-h" { usage(); return 0; }
+        else if a == "--version" {
+            write_stdout("kpm 0.1.0\n");
+            flush_stdout();
+            return 0;
+        } else if starts_with(a, "--") { say_err(str("unknown flag ", a)); return 2; }
+        else { break; }
+        i += 1;
+    }
+    if i >= cli_n.len { usage(); return 2; }
+    var command: u8[>..] = [];
+    command.append(cli_arg(i));
+    i += 1;
+    if command[..] == "version" {
+        write_stdout("kpm 0.1.0\n");
+        flush_stdout();
+        return 0;
+    }
+    if command[..] == "help" { usage(); return 0; }
+    if !apply_root() { return 1; }
+    if command[..] == "daemon" { 
+        if !ensure_config() { return 1; }
+        return serve();
+    }
+    if command[..] == "check" { return cmd_check(); }
+    if command[..] == "doctor" { return cmd_doctor(); }
+    if command[..] == "list" || command[..] == "ls" {
+        while i < cli_n.len {
+            if cli_arg(i) == "--json" { opt_json = true; }
+            else { say_err(str("unknown flag ", cli_arg(i))); return 2; }
+            i += 1;
+        }
+        return rpc_simple("list", "", 0, true);
+    }
+    if command[..] == "add" { return cmd_add(i); }
+    if command[..] == "update" { return cmd_update(i); }
+    if command[..] == "start" {
+        var target: u8[>..] = [];
+        if !take_target(i, target) { return 2; }
+        return rpc_simple("start", target, 0, false);
+    }
+    if command[..] == "stop" {
+        var target: u8[>..] = [];
+        if !take_target(i, target) { return 2; }
+        return rpc_simple("stop", target, 0, false);
+    }
+    if command[..] == "restart" {
+        var target: u8[>..] = [];
+        if !take_target(i, target) { return 2; }
+        return rpc_simple("restart", target, 0, false);
+    }
+    if command[..] == "remove" || command[..] == "rm" {
+        var target: u8[>..] = [];
+        if !take_target(i, target) { return 2; }
+        return rpc_simple("remove", target, 0, false);
+    }
+    if command[..] == "logs" {
+        var target: u8[>..] = [];
+        if !take_target(i, target) { return 2; }
+        i += 1;
+        var tail: i64 = 100;
+        while i < cli_n.len {
+            if cli_arg(i) == "--tail" {
+                var v: u8[>..] = [];
+                if !next_val(i, v) { return 2; }
+                let n, ok = parse_i64(v);
+                if !ok { say_err("bad --tail"); return 2; }
+                tail = n;
+            } else if cli_arg(i) == "--json" { opt_json = true; }
+            else { say_err(str("unknown flag ", cli_arg(i))); return 2; }
+            i += 1;
+        }
+        return rpc_simple("logs", target, tail, false);
+    }
+    if command[..] == "info" {
+        var target: u8[>..] = [];
+        if i < cli_n.len { target.append(cli_arg(i)); }
+        return rpc_simple("info", target, 0, true);
+    }
+    if command[..] == "reload" {
+        if !ensure_config() { return 1; }
+        if !try_probe() {
+            write_stdout("daemon is not running; the config loads on the next start\n");
+            flush_stdout();
+            return 0;
+        }
+        return rpc_simple("reload", "", 0, false);
+    }
+    if command[..] == "status" { return rpc_simple("status", "", 0, false); }
+    if command[..] == "shutdown" { return rpc_simple("shutdown", "", 0, false); }
+    if command[..] == "import" { return cmd_import(i); }
+    say_err(str("unknown command ", command));
+    return 2;
+}
