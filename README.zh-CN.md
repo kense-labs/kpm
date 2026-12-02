@@ -4,29 +4,38 @@
 
 kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux 进程管理器。它能按依赖顺序启动服务、运行定时任务、重启异常退出的进程，并提供实例状态和日志。
 
-[安装](#安装) · [快速开始](#快速开始) · [CLI 操作手册](#cli-操作手册) · [配置与运维](#配置与运维) · [开发与测试](#开发与测试)
+[安装](#安装) · [快速开始](#快速开始) · [使用案例](#使用案例) · [性能数据](#性能数据) · [CLI 操作手册](#cli-操作手册) · [开发与测试](#开发与测试)
 
 ## 安装
 
-从新克隆的仓库一键安装。
+在任意目录复制执行下面的命令。安装脚本下载成功后才会运行。
 
 ```sh
-git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
+(
+  kpm_setup=$(mktemp -d "${TMPDIR:-/tmp}/kpm-setup.XXXXXX") &&
+  trap 'rm -rf "$kpm_setup"' 0 &&
+  curl -fsSL --proto '=https' \
+    https://raw.githubusercontent.com/kense-labs/kpm/main/install.sh \
+    -o "$kpm_setup/install.sh" &&
+  sh "$kpm_setup/install.sh"
+)
 ```
 
-脚本支持 **macOS 和基于 glibc 的 Linux**，架构为 **arm64 和 x86_64**。Windows 用户可在 WSL 2 下使用 Linux 发行版。默认安装需要 `git`、`curl`、`tar` 和 C 工具链。macOS 可用 `xcode-select --install` 安装命令行开发工具。Debian 或 Ubuntu 可用 `sudo apt install build-essential git curl ca-certificates` 安装构建依赖。
-
-[install.sh](install.sh) 下载固定版本的 K v0.2.2。服务器支持字节范围请求时会续传中断的下载。安装器校验压缩包的 SHA-256，再构建 kpm 和两个辅助程序。默认入口为 `~/.local/bin/kpm`。用 `--prefix DIR` 指定安装位置，或设置 `KPM_K` 使用本地兼容的 K 编译器，跳过下载。
+独立安装脚本在 **macOS arm64**（macOS 13 或更高版本）、**Linux arm64**（glibc 2.38 或更高版本）和 **Linux x86_64**（glibc 2.34 或更高版本）上使用固定的 v0.2.1 二进制包。二进制安装需要 `curl`、`tar`，以及 `shasum` 或 `sha256sum`。Windows 用户可以在 WSL 2 中的 glibc Linux 发行版里运行安装命令。 [发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 kpm version
-
-# 在源码目录内使用现有编译器，并指定安装前缀。
-KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
 ```
 
-安装器把每次构建放在 `PREFIX/libexec/kpm` 下，并在全部构建成功后切换 `PREFIX/bin/kpm` 的软链接。用户的配置和 Shell 启动文件保持原样。如果终端找不到 `kpm`，请把 `PREFIX/bin` 加入 `PATH`，或直接用完整路径调用。
+默认安装到 `~/.local`。如需指定位置，在最后一条 `sh` 命令后加上 `--prefix DIR`。服务器支持字节范围请求时，安装器可以续传归档。通过 SHA-256 校验且 kpm 和两个辅助程序全部就绪后，才会切换 `PREFIX/bin/kpm`。之前的安装保留在 `PREFIX/libexec/kpm`。
+
+Intel macOS 或在独立安装时指定 `KPM_K`，会从固定版本的源码构建，需要 Git 和 C 编译器。在源码仓库中运行脚本会构建当前源码。构建默认下载固定的 K v0.2.2，也可以通过 `KPM_K` 指定本地兼容的编译器。
+
+```sh
+# 在源码目录内使用现有 K 编译器构建。
+KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
+```
 
 ## 快速开始
 
@@ -47,6 +56,94 @@ kpm shutdown
 ```
 
 `start` 会在需要时启动本地后台 daemon。daemon 自身的输出位于 `$KPM_ROOT/run/daemon.log`，示例进程的输出位于 `$KPM_ROOT/logs/demo.log`。
+
+## 使用案例
+
+### 扩容依赖缓存的邮件队列
+
+示例用休眠进程代替缓存和邮件 worker，便于本地演练。启动 `queue` 会先启动 `cache`。调整队列大小后，重启整个程序以应用新的实例数量。
+
+```sh
+(
+  set -e
+  KPM_ROOT=$(mktemp -d /tmp/kpm-queue.XXXXXX)
+  export KPM_ROOT
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$KPM_ROOT"' 0
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+
+  kpm add --name cache --no-autostart --startsecs 0 -- /bin/sleep 300
+  kpm add --name queue --no-autostart --startsecs 0 --numprocs 2 \
+    --depends cache --env QUEUE=mail --process-name 'queue-{num}' -- \
+    /bin/sh -c 'echo "$QUEUE worker $KPM_PROCESS_NUM"; exec /bin/sleep 300'
+  kpm start queue
+  kpm update queue --numprocs 3
+  kpm restart queue
+  kpm --json info queue
+  kpm logs queue --tail 2
+)
+```
+
+JSON 输出会列出 `queue-0`、`queue-1` 和 `queue-2`，日志会打印它们的编号及队列名 `mail`。
+
+### 预览 Supervisor 迁移
+
+先预览报表任务和分组的转换结果，再导入到独立实例。dry-run 会输出 KCL，且实例目录仍不存在。
+
+```sh
+(
+  set -e
+  demo=$(mktemp -d /tmp/kpm-migrate.XXXXXX)
+  export KPM_ROOT="$demo/instance"
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$demo"' 0
+  cat > "$demo/supervisor.ini" <<'INI'
+[program:report]
+command=/bin/sh -c 'echo "$REPORT_MODE"; exec /bin/sleep 300'
+environment=REPORT_MODE="daily summary"
+autostart=false
+startsecs=0
+
+[group:reports]
+programs=report
+INI
+  kpm import supervisor "$demo/supervisor.ini" --dry-run
+  test ! -e "$KPM_ROOT"
+  mkdir -p "$KPM_ROOT"
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+  kpm import supervisor "$demo/supervisor.ini"
+  kpm check
+  kpm start '@reports'
+  kpm logs report --tail 1
+)
+```
+
+任务日志会打印 `daily summary`，保留其中的空格。
+
+## 性能数据
+
+### 安装下载量
+
+下列三个平台的独立安装直接下载 kpm 发行包，省去编译。表中统计压缩包的字节数，安装脚本和 Git 流量另计。 [K v0.2.2 编译器归档](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.1 发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+
+| 平台 | 源码安装所需的编译器归档 | 独立安装的 kpm 发行包 | 减少的归档字节占比 |
+| --- | ---: | ---: | ---: |
+| macOS arm64 | 10,673,006 | 273,438 | 97.4% |
+| Linux arm64 | 18,585,016 | 264,191 | 98.6% |
+| Linux x86_64 | 15,656,368 | 257,052 | 98.4% |
+
+### 守护进程负载
+
+两个发行版在同一台 Apple M6（macOS arm64）上各运行三轮，每轮 30 秒。每轮运行 100 个实例，其中 10 个写日志，另有 20 个客户端并发通过本地回环地址轮询状态。表中的 P95 中位数取自三轮各自的 P95。
+
+| 发行版 | 状态查询 P95 中位数 | 状态查询 P95 范围 | 监督循环 P99 |
+| --- | ---: | ---: | ---: |
+| v0.2.0 | 13.13 ms | 13.03–13.14 ms | 20 ms |
+| v0.2.1 | 13.08 ms | 10.43–13.18 ms | 20 ms |
+
+两个版本的实测范围重叠。六轮测试中文件描述符数均回到 206，守护进程 RSS 采样波动为 0 KiB，日志磁盘错误为 0。可以在源码目录对解包后的发行版运行同一负载，两个辅助程序需与 kpm 位于同一目录。
+
+```sh
+python3 tests/load.py /path/to/unpacked/kpm --seconds 30
+```
 
 ## CLI 操作手册
 
@@ -173,14 +270,13 @@ stdout 和 stderr 合并写入日志，达到 1 MiB 时轮转并保留一个 `.1
 
 ### 升级、回退和卸载
 
-更换安装版本前，先关停每个受影响实例根目录的 daemon。需要回退时，先记录当前软链接的目标。
+更换安装版本前，先关停每个受影响实例根目录的 daemon。需要回退时，先记录当前软链接的目标。可重新执行[安装命令](#安装)获取固定发行版，或在更新后的仓库执行 `./install.sh` 构建当前源码。
 
 ```sh
 readlink "$HOME/.local/bin/kpm"
 kpm --root /path/to/instance shutdown
 
-# 在更新后的源码目录执行。
-./install.sh
+# 重新安装后校验配置并启动实例。
 kpm --root /path/to/instance check
 kpm --root /path/to/instance list
 ```

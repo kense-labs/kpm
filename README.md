@@ -4,29 +4,38 @@ English · [简体中文](README.zh-CN.md)
 
 kpm is a process supervisor for macOS and Linux, written in [K](https://github.com/kense-labs/klang). It runs dependency-ordered services and scheduled jobs, restarts failed workers, and exposes per-worker logs and process status.
 
-[Install](#install) · [Quick start](#quick-start) · [CLI reference](#cli-reference) · [Configuration and operations](#configuration-and-operations) · [Development](#development-and-tests)
+[Install](#install) · [Quick start](#quick-start) · [Use cases](#use-cases) · [Performance](#performance) · [CLI reference](#cli-reference) · [Development](#development-and-tests)
 
 ## Install
 
-Install from a fresh checkout with one command.
+Run this block from any directory. It downloads the installer before executing it, so a failed script download stops the command.
 
 ```sh
-git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
+(
+  kpm_setup=$(mktemp -d "${TMPDIR:-/tmp}/kpm-setup.XXXXXX") &&
+  trap 'rm -rf "$kpm_setup"' 0 &&
+  curl -fsSL --proto '=https' \
+    https://raw.githubusercontent.com/kense-labs/kpm/main/install.sh \
+    -o "$kpm_setup/install.sh" &&
+  sh "$kpm_setup/install.sh"
+)
 ```
 
-The script targets **macOS and glibc-based Linux**, on **arm64 and x86_64**. On Windows, use a Linux distribution under WSL 2. For the default install, provide `git`, `curl`, `tar`, and a C toolchain on `PATH`. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed. On Debian or Ubuntu, the build prerequisites can be installed with `sudo apt install build-essential git curl ca-certificates`.
-
-[install.sh](install.sh) downloads the pinned K v0.2.2 compiler, resumes interrupted transfers when the server supports byte ranges, and verifies the archive's SHA-256 before building kpm and its two helpers. The installed command is `~/.local/bin/kpm`. Set `--prefix DIR` for a different location or `KPM_K` to use a compatible local compiler without downloading one.
+The standalone installer uses the pinned v0.2.1 binary bundle on **macOS arm64** (macOS 13+), **Linux arm64** (glibc 2.38+) and **Linux x86_64** (glibc 2.34+). The binary install requires `curl`, `tar` and `shasum` or `sha256sum`. On Windows, run the installer inside a glibc-based Linux distribution under WSL 2. [Release bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 kpm version
-
-# Run from the checkout with an existing compiler and a custom prefix.
-KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
 ```
 
-The installer keeps versioned bundles in `PREFIX/libexec/kpm` and switches the `PREFIX/bin/kpm` symlink after a successful build. It leaves shell profiles and instance data untouched. If `kpm` is unavailable by name, add `PREFIX/bin` to `PATH` in your shell profile or invoke `PREFIX/bin/kpm` directly.
+The default prefix is `~/.local`. To change it, append `--prefix DIR` to the final `sh` command. The installer resumes interrupted archive downloads when the server supports byte ranges, verifies SHA-256, and switches `PREFIX/bin/kpm` only after kpm and both helpers are ready. It keeps previous bundles under `PREFIX/libexec/kpm`.
+
+Intel macOS and standalone installs with `KPM_K` build from the pinned source release and need Git and a C compiler. A checkout builds its own source. Builds use the pinned K v0.2.2 compiler download unless you supply a compatible local compiler with `KPM_K`.
+
+```sh
+# Build a checkout with an existing K compiler.
+KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
+```
 
 ## Quick start
 
@@ -47,6 +56,94 @@ kpm shutdown
 ```
 
 `start` starts a local background daemon when needed. The daemon's own output is in `$KPM_ROOT/run/daemon.log` and the demo worker writes to `$KPM_ROOT/logs/demo.log`.
+
+## Use cases
+
+### Scale a mail queue with a cache dependency
+
+This local demo uses sleeping processes as stand-ins for the cache and queue worker. Starting `queue` starts `cache` first. After resizing the queue, a program-level restart applies the new worker count.
+
+```sh
+(
+  set -e
+  KPM_ROOT=$(mktemp -d /tmp/kpm-queue.XXXXXX)
+  export KPM_ROOT
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$KPM_ROOT"' 0
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+
+  kpm add --name cache --no-autostart --startsecs 0 -- /bin/sleep 300
+  kpm add --name queue --no-autostart --startsecs 0 --numprocs 2 \
+    --depends cache --env QUEUE=mail --process-name 'queue-{num}' -- \
+    /bin/sh -c 'echo "$QUEUE worker $KPM_PROCESS_NUM"; exec /bin/sleep 300'
+  kpm start queue
+  kpm update queue --numprocs 3
+  kpm restart queue
+  kpm --json info queue
+  kpm logs queue --tail 2
+)
+```
+
+The JSON lists `queue-0`, `queue-1`, and `queue-2`. The logs show each worker's number and its `mail` queue.
+
+### Preview a Supervisor migration
+
+Preview a reporting worker and its group before importing into an isolated instance. The dry-run prints KCL and leaves the instance directory absent.
+
+```sh
+(
+  set -e
+  demo=$(mktemp -d /tmp/kpm-migrate.XXXXXX)
+  export KPM_ROOT="$demo/instance"
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$demo"' 0
+  cat > "$demo/supervisor.ini" <<'INI'
+[program:report]
+command=/bin/sh -c 'echo "$REPORT_MODE"; exec /bin/sleep 300'
+environment=REPORT_MODE="daily summary"
+autostart=false
+startsecs=0
+
+[group:reports]
+programs=report
+INI
+  kpm import supervisor "$demo/supervisor.ini" --dry-run
+  test ! -e "$KPM_ROOT"
+  mkdir -p "$KPM_ROOT"
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+  kpm import supervisor "$demo/supervisor.ini"
+  kpm check
+  kpm start '@reports'
+  kpm logs report --tail 1
+)
+```
+
+The worker prints `daily summary` with the space preserved.
+
+## Performance
+
+### Installer download
+
+The standalone installer downloads a kpm release bundle and skips compilation on the three platforms below. The table compares compressed archive sizes in bytes. Script and checkout traffic are excluded. [K v0.2.2 compiler archives](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.1 bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+
+| Platform | Source install compiler archive | Standalone kpm bundle | Archive bytes saved |
+| --- | ---: | ---: | ---: |
+| macOS arm64 | 10,673,006 | 273,438 | 97.4% |
+| Linux arm64 | 18,585,016 | 264,191 | 98.6% |
+| Linux x86_64 | 15,656,368 | 257,052 | 98.4% |
+
+### Daemon under load
+
+Both release binaries ran three 30-second trials on the same Apple M6 (macOS arm64). Each trial ran 100 workers, including 10 log writers, with 20 concurrent clients polling status over loopback. The P95 column is the median of the three per-trial percentiles.
+
+| Release | Status P95 median | Status P95 range | Supervision loop P99 |
+| --- | ---: | ---: | ---: |
+| v0.2.0 | 13.13 ms | 13.03–13.14 ms | 20 ms |
+| v0.2.1 | 13.08 ms | 10.43–13.18 ms | 20 ms |
+
+The measured ranges overlap. In all six trials, file descriptors returned to 206, sampled daemon RSS varied by 0 KiB, and log disk errors were zero. Run the same workload from the checkout with the unpacked release binary and its helpers.
+
+```sh
+python3 tests/load.py /path/to/unpacked/kpm --seconds 30
+```
 
 ## CLI reference
 
@@ -173,14 +270,13 @@ Log files contain stdout and stderr and rotate at 1 MiB, keeping one `.1` file. 
 
 ### Upgrade, rollback, and uninstall
 
-Shut down the daemon for each affected root before changing the installed bundle. Record the installed symlink target if you want to be able to roll back.
+Shut down the daemon for each affected root before changing the installed bundle. Record the installed symlink target if you want to be able to roll back. Rerun the [install command](#install) to install the pinned release, or run `./install.sh` from an updated checkout to build that source.
 
 ```sh
 readlink "$HOME/.local/bin/kpm"
 kpm --root /path/to/instance shutdown
 
-# In the updated checkout.
-./install.sh
+# Rerun the install command before checking and starting the instance.
 kpm --root /path/to/instance check
 kpm --root /path/to/instance list
 ```
