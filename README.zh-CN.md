@@ -145,6 +145,36 @@ INI
 python3 tests/load.py /path/to/unpacked/kpm --seconds 30
 ```
 
+### 与 OxMgr 的浸泡对照
+
+对照使用从源码构建的 kpm，以及用 Rust 实现的 OxMgr v0.6.0 正式二进制。两边各管理 100 个实例，其中 10 个每约 20 ms 写入一条 200 字节日志。20 个客户端分别每秒在本地回环地址查询 10 次完整进程列表。测试每 30 秒使一个实例退出，验证恢复、保留的日志记录和关停。守护进程 CPU 与 RSS 独立于子进程和客户端统计。 [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+
+两个实现依次在同一台 Apple M6 Mac（macOS arm64）上各运行 15 分钟。kpm 的守护进程 CPU 少 35.1%，RSS 中位数少 80.0%，正常关停用时 1.154 秒。两边都恢复了 29 次注入故障，各完成约 18 万次有效列表请求，0 请求错误，退出后无残留子进程。
+
+| 指标 | kpm 源码构建 | OxMgr v0.6.0 |
+| --- | ---: | ---: |
+| 守护进程 CPU，占单核比例 | 6.90% | 10.63% |
+| 守护进程 RSS 中位数 | 3.77 MiB | 18.86 MiB |
+| 完整列表报文 P95 | 1.77 ms | 1.28 ms |
+| 完整列表含 JSON 解码及校验的 P95 | 2.05 ms | 2.16 ms |
+| 全部实例就绪时间 | 1.136 s | 0.375 s |
+| 注入故障恢复中位数 | 56.62 ms | 38.30 ms |
+| 正常关停 | 1.154 s | 20.200 s |
+
+两边的原生列表返回不同字段，报文大小中位数分别为 21,544 字节和 147,680 字节。两边保留的日志记录均完整且序号连续。kpm 在运行中为全部 10 路日志轮转，OxMgr v0.6.0 在启动 worker 前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
+
+另用同一 100 实例负载对 kpm v0.2.1 发行版和优化后的源码构建各跑 30 秒。完整列表报文 P95 从 12.77 ms 降到 1.60 ms，守护进程占单核比例从 6.20% 变为 6.43%。
+
+在空闲的 POSIX 主机上用 Python 3.8 或更高版本运行。macOS 测量还需要 `ps` 和 `lsof`。保持 `RUST_LOG` 未设置，以使用默认日志级别。
+
+```sh
+bench_prefix=$(mktemp -d)
+KPM_K=/path/to/k-v0.2.2 ./install.sh --prefix "$bench_prefix"
+python3 tests/compare_oxmgr.py --kpm "$bench_prefix/bin/kpm" \
+  --oxmgr /path/to/oxmgr --seconds 900 --crash-every 30 \
+  --restart-delay 0 --shutdown-timeout 45 --progress-every 60 --output soak.json
+```
+
 ## CLI 操作手册
 
 ```text
@@ -310,6 +340,9 @@ export KPM_K=/path/to/k
 
 # 通过本地 HTTPS 服务验证 curl 重试和续传。
 python3 tests/install.py
+
+# 保持大日志回复未读，验证其他控制连接继续响应。
+python3 tests/control_io.py "$HOME/.local/bin/kpm"
 
 # 检查模块依赖边界，并对已安装版本运行负载测试。
 python3 tests/architecture.py

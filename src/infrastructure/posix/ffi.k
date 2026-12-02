@@ -19,6 +19,8 @@ extern fn kpm_exec_event(fd: i32) -> i64;
 extern fn kpm_kill_group(pid: i64, signal: i32);
 extern fn kpm_launch_env(path: const u8[:], body: const u8[:]) -> i32;
 extern fn kpm_listen_unix(path: const u8[:]) -> i64;
+extern fn kpm_set_nonblock(handle: i64) -> bool;
+extern fn kpm_wait_control(readable: const i64[:], writable: const i64[:], timeout_ms: i32) -> i32;
 extern fn kpm_log_enqueue(path: const u8[:], bytes: const u8[:]) -> bool;
 extern fn kpm_log_submitted() -> i64;
 extern fn kpm_log_processed() -> i64;

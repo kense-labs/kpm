@@ -25,6 +25,7 @@ namespace kpm;
 var unix_listener: i64 = -1;
 let CONTROL_CLIENT_LIMIT: i64 = 64;
 let CONTROL_TIMEOUT_NS: i64 = 5000000000;
+let SUPERVISION_TICK_NS: i64 = 10000000;
 
 struct ControlPeer {
     sock: i64 = -1,
@@ -105,7 +106,7 @@ fn drop_staged(staged: i64) {
 
 fn append_workers(out: u8[>..]&, target: u8[:]) {
     out.append("\"workers\":[");
-    let program = find_program(target);
+    let program = if target.len == 0 { -1 } else { find_program(target) };
     var first = true;
     for wi in workers.len {
         if !worker_matches(wi, target, program) { continue; }
@@ -234,7 +235,7 @@ fn operation_reply(target: u8[:], out: u8[>..]&) {
     }
 }
 
-fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
+fn handle_request(line: u8[:], out: u8[>..]&, peer: i64, roster: u8[>..]&) {
     out.clear();
     var cmd: u8[>..] = [];
     var token: u8[>..] = [];
@@ -289,6 +290,7 @@ fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
         peers[peer].expires = clock_ns() + 65000000000;
         return;
     }
+    if lifecycle || edit || cmd == "shutdown" { roster.clear(); }
     if lifecycle {
         start_control_action(cmd, target, cascade, peer, asynchronous, out);
         return;
@@ -321,19 +323,24 @@ fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
         }
     }
     if cmd == "list" || cmd == "info" {
-        var selection: u8[>..] = [];
-        if cmd == "info" && target.len > 0 {
+        if cmd == "list" || target.len == 0 {
+            if roster.len == 0 {
+                roster.append("{\"ok\":true,");
+                append_workers(roster, "");
+                roster.append("}\n");
+            }
+            out.append(roster);
+        } else {
             var seeds: i64[>..<] = [];
             var err: u8[>..] = [];
             if !resolve_target(target, seeds, err) {
                 reply_err(out, err);
                 return;
             }
-            selection.append(target);
+            out.append("{\"ok\":true,");
+            append_workers(out, target);
+            out.append("}\n");
         }
-        out.append("{\"ok\":true,");
-        append_workers(out, selection);
-        out.append("}\n");
         return;
     }
     if cmd == "status" {
@@ -537,6 +544,8 @@ fn accept_peers(listener: i64) {
             peers.push(ControlPeer {});
         }
         if slot < 0 { net::close(sock); continue; }
+        // A slow receiver must never block the supervision loop.
+        if !kpm_set_nonblock(sock) { net::close(sock); continue; }
         let rx = kpm_buffer_new();
         if rx == 0 { net::close(sock); continue; }
         peers[slot].sock = sock;
@@ -545,7 +554,7 @@ fn accept_peers(listener: i64) {
     }
 }
 
-fn read_peer(i: i64) -> bool {
+fn read_peer(i: i64, roster: u8[>..]&) -> bool {
     let sock = peers[i].sock;
     let rx = peers[i].rx;
     if peers[i].deferred {
@@ -580,7 +589,7 @@ fn read_peer(i: i64) -> bool {
     var response: u8[>..] = [];
     if peers[i].http {
         peers[i].websocket_program = handle_http(request[..end], request[peers[i].line_end + 1..], response);
-    } else { handle_request(request[..end], response, i); }
+    } else { handle_request(request[..end], response, i, roster); }
     if peers[i].deferred { return true; }
     kpm_buffer_free(rx);
     peers[i].rx = 0;
@@ -610,13 +619,15 @@ fn write_peer(i: i64) -> bool {
     return false;
 }
 
-fn pump_control(listener: i64) {
+fn pump_control(listener: i64, supervision_due: bool, roster: u8[>..]&) {
     if want_run {
         if unix_listener > 0 { accept_peers(unix_listener); }
         accept_peers(listener);
     }
-    pump_ota_reply();
-    pump_process_action();
+    if supervision_due {
+        pump_ota_reply();
+        pump_process_action();
+    }
     let now = clock_ns();
     for i in peers.len {
         if peers[i].sock <= 0 { continue; }
@@ -624,13 +635,54 @@ fn pump_control(listener: i64) {
             close_peer(i);
             continue;
         }
-        if peers[i].rx != 0 && want_run && !read_peer(i) {
+        if peers[i].rx != 0 && want_run && !read_peer(i, roster) {
             close_peer(i);
             continue;
         }
         if peers[i].tx != 0 && !write_peer(i) { close_peer(i); }
     }
     pump_log_subs();
+}
+
+fn wait_control(listener: i64, deadline: i64) {
+    var readable: i64[2 + CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT] = [0; 2 + CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT];
+    var writable: i64[CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT] = [0; CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT];
+    var reads = 0;
+    var writes = 0;
+    readable[reads] = listener;
+    reads += 1;
+    if unix_listener > 0 {
+        readable[reads] = unix_listener;
+        reads += 1;
+    }
+    for i in peers.len {
+        if peers[i].sock <= 0 { continue; }
+        if peers[i].rx != 0 && !peers[i].deferred {
+            readable[reads] = peers[i].sock;
+            reads += 1;
+        }
+        if peers[i].tx != 0 {
+            writable[writes] = peers[i].sock;
+            writes += 1;
+        }
+    }
+    for i in log_subs.len {
+        if log_subs[i].sock <= 0 { continue; }
+        if !log_subs[i].closing {
+            readable[reads] = log_subs[i].sock;
+            reads += 1;
+        }
+        if kpm_buffer_size(log_subs[i].send) > 0 {
+            writable[writes] = log_subs[i].sock;
+            writes += 1;
+        }
+    }
+    let remaining = deadline - clock_ns();
+    if remaining <= 0 { return; }
+    let timeout_ms = (remaining + 999999) / 1000000;
+    if kpm_wait_control(readable[..reads], writable[..writes], timeout_ms as i32) < 0 {
+        sleep_ms(timeout_ms);
+    }
 }
 
 fn open_unix_listener() -> i64 {
@@ -672,7 +724,8 @@ fn serve() -> i64 {
         return 1;
     }
     let listener = net::listen_tcp(cfg_host, cfg_port as i32);
-    if listener <= 0 {
+    if listener <= 0 || !kpm_set_nonblock(listener) {
+        if listener > 0 { net::close(listener); }
         write_stderr("kpm: cannot listen\n");
         return 1;
     }
@@ -700,18 +753,28 @@ fn serve() -> i64 {
     var initial: u8[>..] = [];
     start_control_action("autostart", "", false, -1, false, initial);
     if initial.len > 0 { dlog(initial); }
+    var next_tick = 0;
+    // Serialize the full roster once between worker polls or edits.
+    var roster: u8[>..] = [];
     while want_run {
-        sample_loop_delay();
         if is_cancelled() && !shutting_down {
+            roster.clear();
             if action_id > 0 { finish_control_action(false, "operation interrupted by shutdown"); }
             initial.clear();
             start_control_action("shutdown", "all", false, -1, false, initial);
             if initial.len > 0 { dlog(initial); want_run = false; }
         }
-        tick();
-        pump_control(listener);
+        let now = clock_ns();
+        let supervision_due = now >= next_tick;
+        if supervision_due {
+            roster.clear();
+            sample_loop_delay();
+            tick();
+            next_tick = now + SUPERVISION_TICK_NS;
+        }
+        pump_control(listener, supervision_due, roster);
         if action_id == 0 { collect_config_text(); }
-        if want_run { sleep_ms(10); }
+        if want_run { wait_control(listener, next_tick); }
     }
     for i in peers.len { close_peer(i); }
     peers.clear();

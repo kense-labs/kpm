@@ -145,6 +145,36 @@ The measured ranges overlap. In all six trials, file descriptors returned to 206
 python3 tests/load.py /path/to/unpacked/kpm --seconds 30
 ```
 
+### Soak comparison with OxMgr
+
+The comparison uses a kpm source build and the published Rust OxMgr v0.6.0 binary. Both supervise 100 workers. Ten workers emit a 200-byte line about every 20 ms, and 20 clients each issue ten full-roster requests per second over loopback. The harness forces one worker failure every 30 seconds and checks recovery, retained log records, and shutdown. Daemon CPU and RSS exclude the workers and the client. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+
+Each implementation ran for 15 minutes in sequence on the same Apple M6 Mac (macOS arm64). kpm used 35.1% less daemon CPU and 80.0% less median RSS. Its graceful shutdown took 1.154 seconds. Both recovered all 29 injected failures, served about 180,000 valid roster requests with zero request errors, and shut down without leaving child processes.
+
+| Metric | kpm source build | OxMgr v0.6.0 |
+| --- | ---: | ---: |
+| Daemon CPU (% of one core) | 6.90% | 10.63% |
+| Daemon RSS median | 3.77 MiB | 18.86 MiB |
+| Full-roster wire P95 | 1.77 ms | 1.28 ms |
+| Full-roster P95 including JSON decode and validation | 2.05 ms | 2.16 ms |
+| Time until all workers are ready | 1.136 s | 0.375 s |
+| Median injected-failure recovery | 56.62 ms | 38.30 ms |
+| Graceful shutdown | 1.154 s | 20.200 s |
+
+The native roster responses have different fields. Median payloads were 21,544 bytes for kpm and 147,680 bytes for OxMgr. Both preserved well-formed retained log records without sequence gaps. kpm rotated all ten writers during the run. OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
+
+A separate 30-second run per build compared the released kpm v0.2.1 to the optimized source build on the same 100-worker workload. Full-roster wire P95 fell from 12.77 ms to 1.60 ms. Daemon CPU went from 6.20% to 6.43% of one core.
+
+Run on an otherwise idle POSIX host with Python 3.8 or later. The macOS measurements also use `ps` and `lsof`. Leave `RUST_LOG` unset to use the same OxMgr log level.
+
+```sh
+bench_prefix=$(mktemp -d)
+KPM_K=/path/to/k-v0.2.2 ./install.sh --prefix "$bench_prefix"
+python3 tests/compare_oxmgr.py --kpm "$bench_prefix/bin/kpm" \
+  --oxmgr /path/to/oxmgr --seconds 900 --crash-every 30 \
+  --restart-delay 0 --shutdown-timeout 45 --progress-every 60 --output soak.json
+```
+
 ## CLI reference
 
 ```text
@@ -310,6 +340,9 @@ export KPM_K=/path/to/k
 
 # Exercise installer retries with real curl against a local HTTPS server.
 python3 tests/install.py
+
+# Hold a large log reply unread while other control clients make requests.
+python3 tests/control_io.py "$HOME/.local/bin/kpm"
 
 # Check module boundaries and run load tests against an installed binary.
 python3 tests/architecture.py
