@@ -1,0 +1,41 @@
+# kpm stack. Syntax: https://github.com/kense-labs/kcl
+
+server {
+    host = "127.0.0.1"
+    port = 10086
+    token = ""
+    shutdown_timeout = 10
+    flapping_window = 60
+    flapping_threshold = 5
+}
+
+storage {
+    log_dir = "logs"
+}
+
+program "db" {
+    command = "/bin/sleep"
+    args = ["3600"]
+    autostart = true
+    autorestart = "unexpected"
+    exitcodes = [0]
+    startsecs = 1
+    stopsecs = 5
+    numprocs = 1
+    group = "edge"
+    priority = 10
+}
+
+program "web" {
+    command = "/bin/sleep"
+    args = ["3600"]
+    autostart = true
+    autorestart = "unexpected"
+    exitcodes = [0]
+    startsecs = 1
+    stopsecs = 5
+    numprocs = 1
+    group = "edge"
+    depends_on = ["db"]
+    priority = 20
+}
