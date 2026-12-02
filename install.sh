@@ -41,6 +41,51 @@ select_k_release() {
     esac
 }
 
+archive_matches_digest() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum=$(sha256sum < "$archive") || return 1
+    else
+        require shasum
+        checksum=$(shasum -a 256 < "$archive") || return 1
+    fi
+    [ "${checksum%% *}" = "$digest" ]
+}
+
+fetch_archive() {
+    # Run a new transfer for each attempt. curl's built-in retries can rewind
+    # the output, whereas --continue-at uses the bytes on disk at invocation.
+    for attempt in 1 2 3; do
+        resuming=false
+        if [ -s "$archive" ]; then resuming=true; fi
+        if http_status=$(curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 20 \
+            --max-time 600 --retry 0 --continue-at - --write-out '%{http_code}' \
+            -o "$archive" "$1"); then
+            if archive_matches_digest; then return 0; fi
+            if ! "$resuming" || [ "$attempt" -eq 3 ]; then fail "K release SHA-256 verification failed"; fi
+            rm -f "$archive"
+            printf 'Restarting K download after a SHA-256 mismatch on resume.\n' >&2
+        else
+            curl_status=$?
+            case "$curl_status:$http_status" in
+                33:*|*:416)
+                    if ! "$resuming"; then fail "K server rejected the download (HTTP $http_status)"; fi
+                    if archive_matches_digest; then return 0; fi
+                    rm -f "$archive"
+                    ;;
+                5:*|6:*|7:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*|95:*|22:408|22:429|22:5??)
+                    :
+                    ;;
+                *) fail "K download failed (curl $curl_status, HTTP $http_status)" ;;
+            esac
+            if [ "$attempt" -eq 3 ]; then
+                fail "K download failed after $attempt attempts (curl $curl_status, HTTP $http_status)"
+            fi
+            printf 'Retrying K download (attempt %s of 3).\n' "$((attempt + 1))" >&2
+        fi
+        sleep "$attempt"
+    done
+}
+
 download_k() {
     require curl
     require tar
@@ -49,16 +94,7 @@ download_k() {
     download_dir=$(mktemp -d "${TMPDIR:-/tmp}/kpm-compiler.XXXXXXXX")
     archive="$download_dir/$release.tar.gz"
     printf 'Downloading K %s for %s\n' "$version" "$platform"
-    curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 20 \
-        --max-time 600 --retry 2 -o "$archive" \
-        "https://github.com/kense-labs/klang/releases/download/$version/$release.tar.gz"
-    if command -v sha256sum >/dev/null 2>&1; then
-        checksum=$(sha256sum < "$archive")
-    else
-        require shasum
-        checksum=$(shasum -a 256 < "$archive")
-    fi
-    [ "${checksum%% *}" = "$digest" ] || fail "K release SHA-256 verification failed"
+    fetch_archive "https://github.com/kense-labs/klang/releases/download/$version/$release.tar.gz"
     tar -xzf "$archive" -C "$download_dir"
     compiler_dir="$download_dir/$release"
     [ -x "$compiler_dir/k" ] || fail "K release did not contain the compiler"

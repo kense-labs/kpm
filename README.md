@@ -16,7 +16,7 @@ git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
 
 The script targets **macOS and glibc-based Linux**, on **arm64 and x86_64**. On Windows, use a Linux distribution under WSL 2. For the default install, provide `git`, `curl`, `tar`, and a C toolchain on `PATH`. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed. On Debian or Ubuntu, the build prerequisites can be installed with `sudo apt install build-essential git curl ca-certificates`.
 
-[install.sh](install.sh) downloads the pinned K v0.2.2 compiler and verifies the archive's SHA-256 before building kpm and its two helpers. The installed command is `~/.local/bin/kpm`. Set `--prefix DIR` for a different location or `KPM_K` to use a compatible local compiler without downloading one.
+[install.sh](install.sh) downloads the pinned K v0.2.2 compiler, resumes interrupted transfers when the server supports byte ranges, and verifies the archive's SHA-256 before building kpm and its two helpers. The installed command is `~/.local/bin/kpm`. Set `--prefix DIR` for a different location or `KPM_K` to use a compatible local compiler without downloading one.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -211,6 +211,9 @@ Run from the checkout. The end-to-end suite builds its own binary and helpers un
 ```sh
 export KPM_K=/path/to/k
 "$KPM_K" run ./check.k
+
+# Exercise installer retries with real curl against a local HTTPS server.
+python3 tests/install.py
 
 # Check module boundaries and run load tests against an installed binary.
 python3 tests/architecture.py

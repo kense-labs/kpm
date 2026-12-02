@@ -16,7 +16,7 @@ git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
 
 脚本支持 **macOS 和基于 glibc 的 Linux**，架构为 **arm64 和 x86_64**。Windows 用户可在 WSL 2 下使用 Linux 发行版。默认安装需要 `git`、`curl`、`tar` 和 C 工具链。macOS 可用 `xcode-select --install` 安装命令行开发工具。Debian 或 Ubuntu 可用 `sudo apt install build-essential git curl ca-certificates` 安装构建依赖。
 
-[install.sh](install.sh) 下载固定版本的 K v0.2.2，校验压缩包的 SHA-256，再构建 kpm 和两个辅助程序。默认入口为 `~/.local/bin/kpm`。用 `--prefix DIR` 指定安装位置，或设置 `KPM_K` 使用本地兼容的 K 编译器，跳过下载。
+[install.sh](install.sh) 下载固定版本的 K v0.2.2。服务器支持字节范围请求时会续传中断的下载。安装器校验压缩包的 SHA-256，再构建 kpm 和两个辅助程序。默认入口为 `~/.local/bin/kpm`。用 `--prefix DIR` 指定安装位置，或设置 `KPM_K` 使用本地兼容的 K 编译器，跳过下载。
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -211,6 +211,9 @@ kpm --root /path/to/instance list
 ```sh
 export KPM_K=/path/to/k
 "$KPM_K" run ./check.k
+
+# 通过本地 HTTPS 服务验证 curl 重试和续传。
+python3 tests/install.py
 
 # 检查模块依赖边界，并对已安装版本运行负载测试。
 python3 tests/architecture.py

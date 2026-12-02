@@ -336,14 +336,18 @@ fn write_server(port: i64, token: u8[:], flap: i64) -> bool {
     return write_kcl(body);
 }
 
-fn read_os_pid() -> i64 {
-    var path: u8[>..] = [];
-    kpm::path_join(path, e2e_root, "run/kpm.pid");
+fn read_pid(path: u8[:]) -> i64 {
     var body: u8[>..] = [];
     if !read_file(path, body) { return 0; }
     let p, ok = kpm::parse_i64(trim(body));
     if !ok || p <= 0 { return 0; }
     return p;
+}
+
+fn read_os_pid() -> i64 {
+    var path: u8[>..] = [];
+    kpm::path_join(path, e2e_root, "run/kpm.pid");
+    return read_pid(path);
 }
 
 fn sleep_pump(ms: i64) {
@@ -1840,13 +1844,28 @@ fn scene_bg() {
     if !must(write_server(0, "", 0), "write background server block") { return; }
     let added = run_lines("", false, "add\n--name\nbgjob\n--startsecs\n0\n--stopsecs\n1\n--no-autostart\n--\n/bin/sleep\n30", 10000);
     if !must(added == 0, "add bgjob without a daemon") { return; }
-    let started = run_lines("", false, "start\nbgjob", 20000);
-    if !must(started == 0, "start brings the daemon up") { return; }
+    var launcher_path: u8[>..] = [];
+    root_join("launcher.pid", launcher_path);
+    var argv: u8[>..] = [];
+    arg_add(argv, "/bin/sh");
+    arg_add(argv, "-c");
+    arg_add(argv, "printf '%s\\n' \"$$\" > \"$1\" && shift && exec \"$@\"");
+    arg_add(argv, "kpm-launcher");
+    arg_add(argv, launcher_path);
+    arg_add(argv, kpm_bin);
+    arg_add(argv, "--root");
+    arg_add(argv, e2e_root);
+    arg_add(argv, "start");
+    arg_add(argv, "bgjob");
+    if !must(cli_finish(argv, 20000) == 0, "start brings the daemon up and exits") { return; }
     let pid = read_os_pid();
     if !must(pid > 1 && pid != getpid(), "background daemon wrote a pid") { return; }
+    let launcher = read_pid(launcher_path);
     var ppid: i64 = 0;
     var pgid: i64 = 0;
-    if !must(ps_field(pid, "ppid=", ppid) && ppid == 1, "background daemon is reparented") { return; }
+    // A child subreaper (such as WSL's init) can adopt the daemon instead of PID 1.
+    if !must(launcher > 1 && pid != launcher && ps_field(pid, "ppid=", ppid) && ppid != launcher,
+             str("background daemon outlives its launcher (launcher ", launcher, ", parent ", ppid, ")")) { return; }
     if !must(ps_field(pid, "pgid=", pgid) && pgid == pid, "background daemon leads its own process group") { return; }
     daemon_os_pid = pid;
     var count: i64 = 0;
