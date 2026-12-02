@@ -145,6 +145,20 @@ The measured ranges overlap. In all six trials, file descriptors returned to 206
 python3 tests/load.py /path/to/unpacked/kpm --seconds 30
 ```
 
+### Soak comparison with OxMgr
+
+The comparison uses a kpm source build and the published Rust OxMgr v0.6.0 binary. Both supervise 100 workers. Ten workers emit a 200-byte line about every 20 ms, and 20 clients each issue ten full-roster requests per second over loopback. The harness forces one worker failure every 30 seconds and checks recovery, retained log records, and shutdown. Daemon CPU and RSS exclude the workers and the client. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+
+Run on an otherwise idle POSIX host with Python 3.8 or later. The macOS measurements also use `ps` and `lsof`. Leave `RUST_LOG` unset to use the same OxMgr log level.
+
+```sh
+bench_prefix=$(mktemp -d)
+KPM_K=/path/to/k-v0.2.2 ./install.sh --prefix "$bench_prefix"
+python3 tests/compare_oxmgr.py --kpm "$bench_prefix/bin/kpm" \
+  --oxmgr /path/to/oxmgr --seconds 900 --crash-every 30 \
+  --restart-delay 0 --shutdown-timeout 45 --progress-every 60 --output soak.json
+```
+
 ## CLI reference
 
 ```text
@@ -310,6 +324,9 @@ export KPM_K=/path/to/k
 
 # Exercise installer retries with real curl against a local HTTPS server.
 python3 tests/install.py
+
+# Hold a large log reply unread while other control clients make requests.
+python3 tests/control_io.py "$HOME/.local/bin/kpm"
 
 # Check module boundaries and run load tests against an installed binary.
 python3 tests/architecture.py
