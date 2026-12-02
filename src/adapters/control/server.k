@@ -1,26 +1,30 @@
-// Newline-delimited JSON over TCP. One request, one response, then the socket closes.
+// Drive the control loop and dispatch JSON commands and operation replies.
 
 import std;
 import os;
 import json;
 import net;
-import .util;
-import .model;
-import .engine;
-import .sha1;
-import .native;
-import .actions;
+import shared.text;
+import shared.json;
+import domain.catalog;
+import application.supervisor;
+import application.lifecycle;
+import application.configuration;
+import adapters.control.endpoint;
+import adapters.control.http;
+import adapters.control.program_json;
+import infrastructure.config.repository;
+import infrastructure.config.supervisor_ini;
+import infrastructure.logs.websocket;
+import infrastructure.ota;
+import infrastructure.posix.paths;
+import infrastructure.posix.ffi;
 
 namespace kpm;
 
-let VERSION: const u8[:] = "0.1.0";
-let MAX_CONTROL_LINE: i64 = 1048576;
-let MAX_REPLY_LINE: i64 = 16777216;
 var unix_listener: i64 = -1;
-var instance_id: u8[>..] = [];
 let CONTROL_CLIENT_LIMIT: i64 = 64;
 let CONTROL_TIMEOUT_NS: i64 = 5000000000;
-let HTTP_HEADER_LIMIT: i64 = 65536;
 
 struct ControlPeer {
     sock: i64 = -1,
@@ -134,18 +138,12 @@ fn append_workers(out: u8[>..]&, target: u8[:]) {
         out.append(",\"paused\":");
         if workers[wi].paused { out.append("true"); } else { out.append("false"); }
         out.append(",\"log_write_errors\":");
-        out.append(str(workers[wi].log_errors));
+        out.append(str(workers[wi].log.errors));
         out.append(",\"pid\":");
         out.append(str(workers[wi].os_pid));
         out.push('}');
     }
     out.push(']');
-}
-
-fn count_live_programs() -> i64 {
-    var n = 0;
-    for i in programs.len { if !programs[i].removed { n += 1; } }
-    return n;
 }
 
 fn finish_bool(ok: bool, out: u8[>..]&) {
@@ -234,76 +232,6 @@ fn operation_reply(target: u8[:], out: u8[>..]&) {
         json_string(out, action_results[slot].detail);
         out.append("}\n");
     }
-}
-
-fn reload_config(err: u8[>..]&) -> bool {
-    var body: u8[>..] = [];
-    if !read_config_file(body, err) { return false; }
-    if cfg_source_loaded && cfg_source[..] == body[..] { return true; }
-    var previous: Program[>..<] = [];
-    var previous_hooks: Hook[>..<] = [];
-    for pi in programs.len { previous.push(programs[pi]); }
-    for hi in hooks.len { previous_hooks.push(hooks[hi]); }
-    var host: u8[>..] = [];
-    var token: u8[>..] = [];
-    var log_dir: u8[>..] = [];
-    var source: u8[>..] = [];
-    host.append(cfg_host);
-    token.append(cfg_token);
-    log_dir.append(cfg_log_dir);
-    source.append(cfg_source);
-    let source_loaded = cfg_source_loaded;
-    let port = cfg_port;
-    let bound_port = listen_port;
-    let shutdown = cfg_shutdown;
-    let flap_window = cfg_flap_window;
-    let flap_threshold = cfg_flap_threshold;
-    let arena_mark = text.len;
-    reset_config(true);
-    var ok = parse_config_text(body, err);
-    if ok && (cfg_host[..] != host[..] || cfg_port != port) {
-        buf_set(err, "listen address changed; restart the daemon to apply");
-        ok = false;
-    }
-    if ok && !loopback_host(cfg_host) && cfg_token.len == 0 {
-        buf_set(err, "a token is required for non-loopback control");
-        ok = false;
-    }
-    listen_port = bound_port;
-    if !ok {
-        programs.clear();
-        for pi in previous.len { programs.push(previous[pi]); }
-        rebuild_program_index();
-        hooks.clear();
-        for hi in previous_hooks.len { hooks.push(previous_hooks[hi]); }
-        text.resize(arena_mark);
-        buf_set(cfg_host, host);
-        buf_set(cfg_token, token);
-        buf_set(cfg_log_dir, log_dir);
-        buf_set(cfg_source, source);
-        cfg_source_loaded = source_loaded;
-        cfg_port = port;
-        cfg_shutdown = shutdown;
-        cfg_flap_window = flap_window;
-        cfg_flap_threshold = flap_threshold;
-        return false;
-    }
-    for old in previous.len {
-        let pi = find_program(str_get(previous[old].name));
-        if pi < 0 || previous[old].removed { continue; }
-        programs[pi].id = previous[old].id;
-        programs[pi].version = previous[old].version + 1;
-    }
-    for wi in workers.len {
-        let old = workers[wi].prog;
-        workers[wi].prog = if old >= 0 && old < previous.len {
-            find_program(str_get(previous[old].name))
-        } else { -1 };
-    }
-    compact_config();
-    materialize_stopped();
-    arm_intervals();
-    return true;
 }
 
 fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
@@ -545,7 +473,7 @@ fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
         return;
     }
     if cmd == "ota" {
-        if !start_ota(target) {
+        if !start_ota(target, last_error) {
             reply_err(out, last_error);
             return;
         }
@@ -560,253 +488,6 @@ fn handle_request(line: u8[:], out: u8[>..]&, peer: i64) {
     }
     drop_staged(staged);
     reply_err(out, "unknown command");
-}
-
-fn read_head(sock: i64, line: u8[>..]&, rest: u8[>..]&, limit: i64 = MAX_CONTROL_LINE) -> bool {
-    line.clear();
-    rest.clear();
-    var buf: u8[>..] = [];
-    while buf.len < limit {
-        var i = buf.len;
-        let n = net::read(sock, buf, min(4096, limit - buf.len));
-        if n <= 0 { return false; }
-        while i < buf.len && buf[i] != '\n' { i += 1; }
-        if i < buf.len && buf[i] == '\n' {
-            var end = i;
-            if end > 0 && buf[end - 1] == '\r' { end -= 1; }
-            line.append(buf[..end]);
-            if i + 1 < buf.len { rest.append(buf[i + 1..]); }
-            return line.len > 0;
-        }
-    }
-    return false;
-}
-
-fn read_request(sock: i64, out: u8[>..]&) -> bool {
-    var rest: u8[>..] = [];
-    return read_head(sock, out, rest, MAX_REPLY_LINE);
-}
-
-fn probe_tcp(host: u8[:], port: i64) -> bool {
-    if port <= 0 || port > 65535 { return false; }
-    let sock = net::connect_tcp(host, port as i32, 300);
-    if sock <= 0 { return false; }
-    net::close(sock);
-    return true;
-}
-
-fn write_run_file(name: u8[:], body: u8[:]) -> bool {
-    var path: u8[>..] = [];
-    run_path(name, path);
-    return kpm_write_config(path, body) >= 0;
-}
-
-fn clear_run_files() {
-    var path: u8[>..] = [];
-    run_path("instance", path);
-    delete_file(path);
-    run_path("port", path);
-    delete_file(path);
-    run_path("kpm.pid", path);
-    delete_file(path);
-}
-
-fn publish_instance() -> bool {
-    var secret: u8[24] = [0; 24];
-    if !random_bytes(secret) { return false; }
-    sha1_hex(secret, instance_id);
-    var record: u8[>..] = [];
-    record.append("{\"host\":");
-    if cfg_host == "0.0.0.0" { json_string(record, "127.0.0.1"); }
-    else if cfg_host == "::" { json_string(record, "::1"); }
-    else { json_string(record, cfg_host); }
-    record.append(",\"port\":");
-    record.append(str(listen_port));
-    record.append(",\"id\":");
-    json_string(record, instance_id);
-    record.append("}\n");
-    return write_run_file("kpm.pid", str(getpid(), "\n")) &&
-           write_run_file("instance", record) &&
-           write_run_file("port", str(listen_port, "\n"));
-}
-
-fn read_instance(host: u8[>..]&, port: i64&, id: u8[>..]&) -> bool {
-    var path: u8[>..] = [];
-    run_path("instance", path);
-    var body: u8[>..] = [];
-    if stat_size(path, true) > 4096 || !read_file(path, body) { return false; }
-    host.clear();
-    id.clear();
-    port = 0;
-    var scratch: u8[>..] = [];
-    var r = json::reader(body);
-    json::each_member(r) { key =>
-        if key == "host" { read_buf(r, host, scratch); }
-        else if key == "port" { port = json::read_int(r); }
-        else if key == "id" { read_buf(r, id, scratch); }
-        else { json::skip(r); }
-    };
-    return json::finish(r) && host.len > 0 && port > 0 && port <= 65535 && id.len == 40;
-}
-
-fn probe_instance() -> bool {
-    var host: u8[>..] = [];
-    var port: i64 = 0;
-    var id: u8[>..] = [];
-    if !read_instance(host, port, id) { return false; }
-    return probe_endpoint(host, port, id);
-}
-
-fn probe_endpoint(host: u8[:], port: i64, id: u8[:]) -> bool {
-    let sock = net::connect_tcp(host, port as i32, 250);
-    if sock <= 0 { return false; }
-    defer net::close(sock);
-    net::set_timeout(sock, 250, 250);
-    if !net::write_all(sock, "{\"cmd\":\"hello\"}\n") { return false; }
-    var reply: u8[>..] = [];
-    var rest: u8[>..] = [];
-    if !read_head(sock, reply, rest, 4096) { return false; }
-    return reply == str("{\"ok\":true,\"message\":\"", id, "\"}");
-}
-
-fn blank_headers(buf: u8[:]) -> bool {
-    if contains_text(buf, "\r\n\r\n") { return true; }
-    if contains_text(buf, "\n\n") { return true; }
-    return false;
-}
-
-fn header_value(headers: u8[:], name: u8[:], out: u8[>..]&) -> bool {
-    out.clear();
-    var i = 0;
-    while i < headers.len {
-        let start = i;
-        while i < headers.len && headers[i] != '\n' { i += 1; }
-        let row = trim(headers[start..i]);
-        if row.len == 0 { return false; }
-        let key, value, ok = split_once(row, ':');
-        if ok && same_word(key, name) {
-            out.append(trim(value));
-            return out.len > 0;
-        }
-        if i < headers.len { i += 1; }
-    }
-    return false;
-}
-
-fn http_authorized(headers: u8[:]) -> bool {
-    if cfg_token.len == 0 { return true; }
-    var auth: u8[>..] = [];
-    return header_value(headers, "Authorization", auth) &&
-           starts_with(auth, "Bearer ") && auth[7..] == cfg_token[..];
-}
-
-fn logs_name(path: u8[:], name: u8[>..]&) -> bool {
-    let prefix = "/logs/";
-    if path.len <= prefix.len || path[..prefix.len] != prefix { return false; }
-    name.clear();
-    var i = prefix.len;
-    while i < path.len && path[i] != '?' && path[i] != '#' {
-        name.push(path[i]);
-        i += 1;
-    }
-    return valid_name(name);
-}
-
-fn http_reply(out: u8[>..]&, status: u8[:], kind: u8[:], body: u8[:]) {
-    out.clear();
-    out.append("HTTP/1.1 ");
-    out.append(status);
-    out.append("\r\nContent-Type: ");
-    out.append(kind);
-    out.append("\r\nContent-Length: ");
-    out.append(str(body.len));
-    out.append("\r\nConnection: close\r\n\r\n");
-    out.append(body);
-}
-
-fn dashboard_body(out: u8[>..]&) {
-    out.clear();
-    out.append("<!DOCTYPE html><title>kpm</title><pre>\n");
-    for pi in programs.len {
-        if programs[pi].removed { continue; }
-        var shown = false;
-        for wi in workers.len {
-            if workers[wi].removed || workers[wi].prog != pi { continue; }
-            out.append(str_get(programs[pi].name));
-            out.push(' ');
-            out.append(state_name(workers[wi].state));
-            out.push('\n');
-            shown = true;
-        }
-        if !shown {
-            out.append(str_get(programs[pi].name));
-            out.append(" STOPPED\n");
-        }
-    }
-    out.append("</pre>\n");
-}
-
-fn ws_handshake(out: u8[>..]&, key: u8[:]) {
-    var accept: u8[>..] = [];
-    ws_accept(key, accept);
-    out.clear();
-    out.append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
-    out.append(accept);
-    out.append("\r\n\r\n");
-}
-
-fn ws_request(headers: u8[:], key: u8[>..]&) -> bool {
-    var field: u8[>..] = [];
-    if !header_value(headers, "Upgrade", field) || !same_word(field, "websocket") { return false; }
-    if !header_value(headers, "Connection", field) { return false; }
-    var upgrade = false;
-    for word in split(field, ',') {
-        if same_word(trim(word), "upgrade") { upgrade = true; }
-    }
-    if !upgrade || !header_value(headers, "Sec-WebSocket-Version", field) || field != "13" { return false; }
-    if !header_value(headers, "Sec-WebSocket-Key", key) || key.len != 24 || key[22..] != "==" { return false; }
-    for b in key[..22] {
-        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
-             (b >= '0' && b <= '9') || b == '+' || b == '/') { return false; }
-    }
-    return true;
-}
-
-fn handle_http(line: u8[:], headers: u8[:], out: u8[>..]&) -> i64 {
-    let rest = line[4..];
-    let path, protocol, separated = split_once(rest, ' ');
-    if !separated || protocol != "HTTP/1.1" {
-        http_reply(out, "400 Bad Request", "text/plain", "");
-        return -1;
-    }
-    if !http_authorized(headers) {
-        http_reply(out, "401 Unauthorized", "text/plain", "");
-        return -1;
-    }
-    var name: u8[>..] = [];
-    if logs_name(path, name) {
-        var key: u8[>..] = [];
-        if !ws_request(headers, key) {
-            http_reply(out, "400 Bad Request", "text/plain", "");
-            return -1;
-        }
-        let pi = find_program(name);
-        if pi < 0 {
-            http_reply(out, "404 Not Found", "text/plain", "");
-            return -1;
-        }
-        ws_handshake(out, key);
-        return programs[pi].id;
-    }
-    let bare, _, _ = split_once(path, '?');
-    if bare == "/" {
-        var body: u8[>..] = [];
-        dashboard_body(body);
-        http_reply(out, "200 OK", "text/html; charset=utf-8", body);
-        return -1;
-    }
-    http_reply(out, "404 Not Found", "text/plain", "");
-    return -1;
 }
 
 fn close_peer(i: i64) {
@@ -831,7 +512,7 @@ fn queue_peer_reply(i: i64, response: u8[:]) -> bool {
 
 fn pump_ota_reply() {
     if ota_proc <= 0 { return; }
-    let outcome = poll_ota();
+    let outcome = poll_ota(last_error);
     if outcome == 0 { return; }
     record_operation(ota_operation_id, outcome > 0, if outcome > 0 { "" } else { last_error[..] });
     ota_operation_id = 0;
@@ -921,7 +602,7 @@ fn write_peer(i: i64) -> bool {
             if !programs[pi].removed && programs[pi].id == peers[i].websocket_program {
                 let sock = peers[i].sock;
                 peers[i].sock = -1;
-                log_subscribe(sock, pi);
+                log_subscribe(sock, programs[pi].id);
                 break;
             }
         }
@@ -1035,7 +716,7 @@ fn serve() -> i64 {
     for i in peers.len { close_peer(i); }
     peers.clear();
     cancel_ota();
-    if ota_proc > 0 { poll_ota(); }
+    if ota_proc > 0 { poll_ota(last_error); }
     if !shutting_down { force_shutdown(); }
     close_log_subs();
     close_unix_listener();

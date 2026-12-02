@@ -1,10 +1,13 @@
-// Advance lifecycle commands in the supervisor loop, including waits.
+// Plan and advance start, stop, restart, remove, and shutdown operations.
+
 import std;
 import os;
-import .model;
-import .engine;
-import .util;
-import .native;
+import shared.text;
+import domain.catalog;
+import application.supervisor;
+import application.configuration;
+import infrastructure.config.repository;
+import infrastructure.posix.ffi;
 
 namespace kpm;
 
