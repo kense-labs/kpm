@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -18,6 +19,11 @@ typedef struct {
     uint8_t *data;
     int64_t len;
 } sl_u8;
+
+typedef struct {
+    int64_t *data;
+    int64_t len;
+} sl_i64;
 
 static int copy_path(sl_u8 from, char out[PATH_MAX]) {
     if (from.len <= 0 || from.len >= PATH_MAX ||
@@ -240,6 +246,13 @@ int32_t kpm_launch_env(sl_u8 path, sl_u8 body) {
     return fd;
 }
 
+uint8_t kpm_set_nonblock(int64_t handle) {
+    if (handle <= 0 || handle - 1 > INT_MAX) return 0;
+    int fd = (int)(handle - 1);
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
 int64_t kpm_listen_unix(sl_u8 path) {
     struct sockaddr_un addr = {0};
     if (path.len <= 0 || path.len >= (int64_t)sizeof(addr.sun_path) ||
@@ -255,7 +268,7 @@ int64_t kpm_listen_unix(sl_u8 path) {
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 ||
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || !kpm_set_nonblock((int64_t)fd + 1) ||
         bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return -1;
@@ -267,6 +280,29 @@ int64_t kpm_listen_unix(sl_u8 path) {
     }
     /* K's POSIX net handles reserve zero and encode a descriptor as fd + 1. */
     return (int64_t)fd + 1;
+}
+
+static size_t poll_handles(struct pollfd *fds, size_t count, sl_i64 handles, short events) {
+    for (int64_t i = 0; i < handles.len; ++i) {
+        int64_t handle = handles.data[i];
+        if (handle <= 0 || handle - 1 > INT_MAX) continue;
+        fds[count++] = (struct pollfd){ .fd = (int)(handle - 1), .events = events };
+    }
+    return count;
+}
+
+int32_t kpm_wait_control(sl_i64 readable, sl_i64 writable, int32_t timeout_ms) {
+    /* Two listeners plus read and write interests for all control peers and log streams. */
+    struct pollfd fds[2 + 2 * (64 + 128)];
+    int64_t capacity = sizeof(fds) / sizeof(fds[0]);
+    if (readable.len < 0 || readable.len > capacity ||
+        writable.len < 0 || writable.len > capacity - readable.len ||
+        timeout_ms < 0) return -1;
+    size_t count = poll_handles(fds, 0, readable, POLLIN);
+    count = poll_handles(fds, count, writable, POLLOUT);
+    int result = poll(fds, (nfds_t)count, timeout_ms);
+    /* Let the caller check for cancellation when interrupted. */
+    return result < 0 && errno == EINTR ? 0 : result;
 }
 
 struct log_write {
