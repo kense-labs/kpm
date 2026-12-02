@@ -2,4 +2,4 @@
 
 namespace kpm;
 
-let VERSION: const u8[:] = "0.2.1";
+let VERSION: const u8[:] = "0.2.2";

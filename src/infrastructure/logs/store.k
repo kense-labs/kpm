@@ -67,14 +67,14 @@ fn buffer_log(log: WorkerLog&, chunk: u8[:]) {
     }
     let slot = log.slot;
     let start = max(0, chunk.len - LOG_RING_SIZE);
-    var next = log.next;
-    var i = start;
-    while i < chunk.len {
-        log_rings[slot].bytes[next] = chunk[i];
-        next = (next + 1) % LOG_RING_SIZE;
-        i += 1;
+    let first = min(LOG_RING_SIZE - log.next, chunk.len - start);
+    let end = log.next + first;
+    kpm_copy_bytes(log_rings[slot].bytes[log.next..end], chunk[start..start + first]);
+    let rest = chunk.len - start - first;
+    if rest > 0 {
+        kpm_copy_bytes(log_rings[slot].bytes[..rest], chunk[start + first..]);
     }
-    log.next = next;
+    log.next = (end + rest) % LOG_RING_SIZE;
     log.used = min(LOG_RING_SIZE, log.used + chunk.len);
 }
 

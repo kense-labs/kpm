@@ -8,9 +8,11 @@ import kpm_core.domain.restart;
 import kpm_core.domain.schedule;
 import kpm_core.infrastructure.config.repository;
 import kpm_core.infrastructure.config.supervisor_ini;
+import kpm_core.infrastructure.logs.store;
 import kpm_core.infrastructure.ota;
 import kpm_core.application.supervisor;
 import kpm_core.application.lifecycle;
+import kpm_core.adapters.control.server;
 import kpm_core.adapters.control.sha1;
 
 namespace kpm_test;
@@ -354,4 +356,37 @@ fn check_action_deadline() {
     expect(kpm::advance_action_at(action, [], starting, 100, err) == -1 &&
            kpm::contains_text(err, "did not finish"), "launch timeout at its deadline");
     kpm::engine_reset();
+}
+
+fn check_log_ring() {
+    kpm::reset_log_storage();
+    defer kpm::reset_log_storage();
+    var log = kpm::WorkerLog {};
+    var missing: u8[>..] = [];
+    kpm::path_join(missing, test_dir, "no-log-file");
+    kpm::str_set(log.path, missing);
+    var first: u8[32767] = [65; 32767];
+    var crossing: u8[4] = [66, 67, 68, 69];
+    kpm::buffer_log(log, first);
+    kpm::buffer_log(log, crossing);
+    var tail: u8[>..] = [];
+    expect(kpm::read_worker_tail(log, 1, 6, tail) && tail == "AABCDE",
+           "in-memory log tail preserves byte order across a wrap");
+
+    var longer: u8[32771] = [80; 32771];
+    longer[2] = 'X';
+    longer[3] = 'Y';
+    longer[32770] = 'Z';
+    kpm::buffer_log(log, longer);
+    expect(kpm::read_worker_tail(log, 1, kpm::LOG_RING_SIZE, tail) &&
+           tail.len == kpm::LOG_RING_SIZE && tail[0] == 'Y' && tail[1] == 'P' &&
+           tail[tail.len - 1] == 'Z', "in-memory log tail keeps the suffix of an oversized chunk");
+}
+
+fn check_overdue_control_wait() {
+    var waiting = kpm::LaunchWait {};
+    kpm::wait_control(-1, 0, -1, waiting);
+    expect(waiting.process_ready, "overdue control waits check the process event queue on the next pass");
+    kpm::wait_control(-1, -1, -1, waiting);
+    expect(!waiting.process_ready, "overdue control waits clear the event flag on the polling backend");
 }

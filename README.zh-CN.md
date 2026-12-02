@@ -21,7 +21,7 @@ kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux �
 )
 ```
 
-独立安装脚本在 **macOS arm64**（macOS 13 或更高版本）、**Linux arm64**（glibc 2.38 或更高版本）和 **Linux x86_64**（glibc 2.34 或更高版本）上使用固定的 v0.2.1 二进制包。二进制安装需要 `curl`、`tar`，以及 `shasum` 或 `sha256sum`。Windows 用户可以在 WSL 2 中的 glibc Linux 发行版里运行安装命令。 [发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+独立安装脚本在 **macOS arm64**（macOS 13 或更高版本）、**Linux arm64**（glibc 2.34 或更高版本）和 **Linux x86_64**（glibc 2.34 或更高版本）上使用固定的 v0.2.2 二进制包。二进制安装需要 `curl`、`tar`，以及 `shasum` 或 `sha256sum`。Windows 用户可以在 WSL 2 中的 glibc Linux 发行版里运行安装命令。 [发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -31,6 +31,8 @@ kpm version
 默认安装到 `~/.local`。如需指定位置，在最后一条 `sh` 命令后加上 `--prefix DIR`。服务器支持字节范围请求时，安装器可以续传归档。通过 SHA-256 校验且 kpm 和两个辅助程序全部就绪后，才会切换 `PREFIX/bin/kpm`。之前的安装保留在 `PREFIX/libexec/kpm`。
 
 Intel macOS 或在独立安装时指定 `KPM_K`，会从固定版本的源码构建，需要 Git 和 C 编译器。在源码仓库中运行脚本会构建当前源码。构建默认下载固定的 K v0.2.2，也可以通过 `KPM_K` 指定本地兼容的编译器。
+
+发行包在 macOS 使用 kqueue，在 Linux 上使用 epoll 和守护进程可用的 pidfd。`kpm --json status` 中的 `process_events` 表示当前事件后端是否启用，`log_queue_high_water_bytes` 表示日志队列占用的峰值字节数，`log_queue_rejected_bytes` 表示队列累计拒收的日志内容字节数。用原版 K 编译器构建时采用周期性进程轮询。发行包也可在启动守护进程前设置 `KPM_PROCESS_POLL=1` 强制轮询。运行时补丁归档包含固定的 K 提交、许可证和重建方法。 [K 进程事件源码](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
 ```sh
 # 在源码目录内使用现有 K 编译器构建。
@@ -122,57 +124,67 @@ INI
 
 ### 安装下载量
 
-下列三个平台的独立安装直接下载 kpm 发行包，省去编译。表中统计压缩包的字节数，安装脚本和 Git 流量另计。 [K v0.2.2 编译器归档](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.1 发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+下列平台的独立安装直接下载 kpm 发行包，省去编译。表中统计压缩包字节数，安装脚本和 Git 流量另计。 [K v0.2.2 编译器归档](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.2 发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
 
-| 平台 | 源码安装所需的编译器归档 | 独立安装的 kpm 发行包 | 减少的归档字节占比 |
+| 平台 | 源码安装所需的编译器归档 | kpm v0.2.2 发行包 | 减少的归档字节占比 |
 | --- | ---: | ---: | ---: |
-| macOS arm64 | 10,673,006 | 273,438 | 97.4% |
-| Linux arm64 | 18,585,016 | 264,191 | 98.6% |
-| Linux x86_64 | 15,656,368 | 257,052 | 98.4% |
+| macOS arm64 | 10,673,006 | 293,412 | 97.3% |
+| Linux arm64 | 18,585,016 | 280,413 | 98.5% |
+| Linux x86_64 | 15,656,368 | 277,643 | 98.2% |
 
-### 守护进程负载
+### 启动与进程监督
 
-两个发行版在同一台 Apple M6（macOS arm64）上各运行三轮，每轮 30 秒。每轮运行 100 个实例，其中 10 个写日志，另有 20 个客户端并发通过本地回环地址轮询状态。表中的 P95 中位数取自三轮各自的 P95。
+所有性能数据来自同一台运行 macOS 27.2.1 的 Apple M6，宿主有日常后台活动。基线是用 K v0.2.2 构建的上一个 `main` 提交 `1ae5ff0`，候选就是 kpm v0.2.2 的 macOS arm64 发行二进制。每种布局交错运行两个版本，每版启动新守护进程 5 次，取就绪时间中位数。
 
-| 发行版 | 状态查询 P95 中位数 | 状态查询 P95 范围 | 监督循环 P99 |
-| --- | ---: | ---: | ---: |
-| v0.2.0 | 13.13 ms | 13.03–13.14 ms | 20 ms |
-| v0.2.1 | 13.08 ms | 10.43–13.18 ms | 20 ms |
+| 100 实例布局 | 上一个 `main` | v0.2.2 |
+| --- | ---: | ---: |
+| 100 个独立程序 | 1,129.06 ms | 213.43 ms |
+| 4 个程序，各 25 个实例 | 237.63 ms | 228.96 ms |
+| 100 个程序组成依赖链 | 2,134.96 ms | 1,346.23 ms |
+| 99 个程序依赖同一个前置程序 | 2,132.55 ms | 1,256.91 ms |
 
-两个版本的实测范围重叠。六轮测试中文件描述符数均回到 206，守护进程 RSS 采样波动为 0 KiB，日志磁盘错误为 0。可以在源码目录对解包后的发行版运行同一负载，两个辅助程序需与 kpm 位于同一目录。
+依赖用例为前置程序设定了 1 秒 `startsecs`。4 程序布局的两组样本范围重叠。单独追踪显示，两版解析配置、建立实例表和生成计划都在前 6 毫秒内完成。100 个独立程序的相邻派发间隔中位数从 11.23 毫秒降至 1.43 毫秒。自动启动最多允许 24 个待确认的启动或 pre-start hook。依赖方仍须等每个前置程序的全部实例就绪。手动 `start` 和 `restart` 保留遇到首个失败便返回的行为。
 
-```sh
-python3 tests/load.py /path/to/unpacked/kpm --seconds 30
-```
+每种规模先测 8 秒空闲，再按每秒 200 次完整列表请求测 8 秒。CPU 按单核计，P95 包含已完成响应的解码和校验时间。
+
+| 实例数 | 空闲 CPU，旧版 → v0.2.2 | 列表解码 P95 | 1,600 次请求中的完成数 |
+| ---: | ---: | ---: | ---: |
+| 100 | 7.62% → 0.25% | 2.65 → 1.14 ms | 1,600 → 1,600 |
+| 400 | 16.23% → 1.00% | 5.39 → 3.61 ms | 1,600 → 1,600 |
+| 1,000 | 64.46% → 2.62% | 124.60 → 5.51 ms | 1,580 → 1,600 |
+
+1,000 实例时，从计划发出到收到响应的 P99 从 1,101.72 毫秒降至 15.04 毫秒。macOS 多占用一个队列描述符。Linux 启用事件时还为每个被跟踪的进程持有一个 pidfd。调度和截止时间仍由周期性的维护循环处理。
+
+### 日志压力
+
+每版各跑四轮，每轮 6 秒。10 个写入者分别产生每秒 0.1、2、10 MB 的日志，以及每秒 2 → 20 → 2 MB 的突发流量。测试程序跟随文件轮转，捕获了两版写入的全部记录。两版每轮都完成 1,200 次列表查询，并向慢读客户端完整返回 900 kB 的日志回复。10 MB/s 时，列表解码 P95 从 2.87 毫秒降至 1.65 毫秒，守护进程 CPU 从单核的 18.49% 升至 35.33%。这些数据描述本次短测中的延迟和 CPU 取舍。
 
 ### 与 OxMgr 的浸泡对照
 
-对照使用从源码构建的 kpm，以及用 Rust 实现的 OxMgr v0.6.0 正式二进制。两边各管理 100 个实例，其中 10 个每约 20 ms 写入一条 200 字节日志。20 个客户端分别每秒在本地回环地址查询 10 次完整进程列表。测试每 30 秒使一个实例退出，验证恢复、保留的日志记录和关停。守护进程 CPU 与 RSS 独立于子进程和客户端统计。 [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+三个构建依次各跑 900 秒，均管理 100 个实例。其中 10 个实例约每 20 毫秒写入 200 字节，20 个客户端分别每秒在本地回环地址请求 10 次完整列表，每 30 秒注入一次进程退出。每轮均恢复全部 29 次故障，返回约 18 万条有效响应，请求错误为零，保留的日志序号连续，正常关停后无残留子进程。CPU 和 RSS 只统计守护进程。 [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
 
-两个实现依次在同一台 Apple M6 Mac（macOS arm64）上各运行 15 分钟。kpm 的守护进程 CPU 少 35.1%，RSS 中位数少 80.0%，正常关停用时 1.154 秒。两边都恢复了 29 次注入故障，各完成约 18 万次有效列表请求，0 请求错误，退出后无残留子进程。
+| 指标 | kpm `1ae5ff0` | kpm v0.2.2 | OxMgr v0.6.0 |
+| --- | ---: | ---: | ---: |
+| 全部实例就绪 | 1.334 s | 0.218 s | 0.386 s |
+| 完整列表报文 P95 | 2.03 ms | 0.79 ms | 1.28 ms |
+| 完整列表含解码和校验 P95 | 2.38 ms | 1.57 ms | 1.90 ms |
+| 守护进程 CPU，占单核比例 | 6.39% | 6.26% | 8.81% |
+| 守护进程 RSS 中位数 | 3,856 KiB | 6,592 KiB | 19,920 KiB |
+| 注入故障恢复中位数 | 59.18 ms | 43.14 ms | 21.53 ms |
+| 正常关停 | 1.221 s | 0.066 s | 20.256 s |
 
-| 指标 | kpm 源码构建 | OxMgr v0.6.0 |
-| --- | ---: | ---: |
-| 守护进程 CPU，占单核比例 | 6.90% | 10.63% |
-| 守护进程 RSS 中位数 | 3.77 MiB | 18.86 MiB |
-| 完整列表报文 P95 | 1.77 ms | 1.28 ms |
-| 完整列表含 JSON 解码及校验的 P95 | 2.05 ms | 2.16 ms |
-| 全部实例就绪时间 | 1.136 s | 0.375 s |
-| 注入故障恢复中位数 | 56.62 ms | 38.30 ms |
-| 正常关停 | 1.154 s | 20.200 s |
+原生列表响应的字段不同，报文大小中位数按表格顺序为 21,638、21,642 和 147,778 字节。测试沿用各自的日志策略。kpm 在写入时轮转，OxMgr v0.6.0 在启动实例前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
-两边的原生列表返回不同字段，报文大小中位数分别为 21,544 字节和 147,680 字节。两边保留的日志记录均完整且序号连续。kpm 在运行中为全部 10 路日志轮转，OxMgr v0.6.0 在启动 worker 前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
-
-另用同一 100 实例负载对 kpm v0.2.1 发行版和优化后的源码构建各跑 30 秒。完整列表报文 P95 从 12.77 ms 降到 1.60 ms，守护进程占单核比例从 6.20% 变为 6.43%。
-
-在空闲的 POSIX 主机上用 Python 3.8 或更高版本运行。macOS 测量还需要 `ps` 和 `lsof`。保持 `RUST_LOG` 未设置，以使用默认日志级别。
+在源码目录用 Python 3.8 或更高版本运行，两个辅助程序与解包后的 kpm 放在同一目录。保持 `RUST_LOG` 未设置。macOS 测量还用到 `ps` 和 `lsof`。归档包含运行参数、二进制摘要、启动追踪和各轮原始测量数据。 [基准数据](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
 
 ```sh
-bench_prefix=$(mktemp -d)
-KPM_K=/path/to/k-v0.2.2 ./install.sh --prefix "$bench_prefix"
-python3 tests/compare_oxmgr.py --kpm "$bench_prefix/bin/kpm" \
-  --oxmgr /path/to/oxmgr --seconds 900 --crash-every 30 \
-  --restart-delay 0 --shutdown-timeout 45 --progress-every 60 --output soak.json
+python3 tests/benchmark_lifecycle.py /path/to/baseline/kpm startup \
+  --against /path/to/v0.2.2/kpm --repeat 5
+python3 tests/compare_oxmgr.py --kpm /path/to/baseline/kpm \
+  --candidate /path/to/v0.2.2/kpm --oxmgr /path/to/oxmgr \
+  --order kpm,candidate,oxmgr --seconds 900 --workers 100 --writers 10 \
+  --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
+  --shutdown-timeout 45 --progress-every 60 --output soak.json
 ```
 
 ## CLI 操作手册
@@ -343,6 +355,7 @@ python3 tests/install.py
 
 # 保持大日志回复未读，验证其他控制连接继续响应。
 python3 tests/control_io.py "$HOME/.local/bin/kpm"
+python3 tests/autostart.py "$HOME/.local/bin/kpm"
 
 # 检查模块依赖边界，并对已安装版本运行负载测试。
 python3 tests/architecture.py
@@ -351,6 +364,8 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 ```
 
 负载测试运行 100 个实例，其中 10 个持续写日志，另有 20 个并发状态查询客户端。验收线为查询 P95 ≤ 200 ms、监督循环 P99 ≤ 250 ms、RSS 波动 ≤ 8 MiB、文件描述符恢复至接近基线，且日志磁盘错误为 0。
+
+发行验证在 macOS arm64、Linux arm64 及 WSL 2 的 Linux x86_64 上运行 `check.k`、安装器和守护进程专项测试。macOS 发行包的部署目标为 macOS 13，实测环境为 macOS 27.2.1。Linux 发行包所需的最高 glibc 符号版本为 2.34，实测覆盖 glibc 2.35 和 2.39。Intel macOS 的安装分支由安装器用例覆盖。
 
 ## 许可证
 

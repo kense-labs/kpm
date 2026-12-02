@@ -7,6 +7,18 @@ import shared.text;
 namespace kpm;
 
 var root_dir: u8[>..] = [];
+var trace_lifecycle = false;
+
+fn enable_lifecycle_trace() {
+    var toggle: u8[>..] = [];
+    trace_lifecycle = env("KPM_LIFECYCLE_TRACE", toggle) && toggle[..] == "1";
+}
+
+fn lifecycle_trace(phase: u8[:], worker: u8[:] = "-") {
+    if !trace_lifecycle { return; }
+    write_stderr(str("kpm-phase\t", clock_ns(), "\t", phase, "\t", worker, "\n"));
+    flush_stderr();
+}
 
 fn config_path(out: u8[>..]&) { path_join(out, root_dir, "kpm.kcl"); }
 

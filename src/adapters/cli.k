@@ -783,7 +783,10 @@ fn dispatch_cli(inv: cordis_cli::Invocation&, opts: CliOptions&) -> i64 {
         if lock == -2 { say_err("daemon is already running or root is being edited"); return 1; }
         if lock < 0 { say_err("cannot lock the root"); return 1; }
         defer kpm_close_fd(lock);
+        enable_lifecycle_trace();
+        lifecycle_trace("config-load-begin");
         if !ensure_config(true) { return 1; }
+        lifecycle_trace("config-loaded");
         return serve();
     }
     let arg = if inv.positionals.len > 0 { inv.positionals[0] } else { "" };
