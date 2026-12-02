@@ -163,6 +163,8 @@ python3 tests/load.py /path/to/unpacked/kpm --seconds 30
 
 两边的原生列表返回不同字段，报文大小中位数分别为 21,544 字节和 147,680 字节。两边保留的日志记录均完整且序号连续。kpm 在运行中为全部 10 路日志轮转，OxMgr v0.6.0 在启动 worker 前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
+另用同一 100 实例负载对 kpm v0.2.1 发行版和优化后的源码构建各跑 30 秒。完整列表报文 P95 从 12.77 ms 降到 1.60 ms，守护进程占单核比例从 6.20% 变为 6.43%。
+
 在空闲的 POSIX 主机上用 Python 3.8 或更高版本运行。macOS 测量还需要 `ps` 和 `lsof`。保持 `RUST_LOG` 未设置，以使用默认日志级别。
 
 ```sh

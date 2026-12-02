@@ -163,6 +163,8 @@ Each implementation ran for 15 minutes in sequence on the same Apple M6 Mac (mac
 
 The native roster responses have different fields. Median payloads were 21,544 bytes for kpm and 147,680 bytes for OxMgr. Both preserved well-formed retained log records without sequence gaps. kpm rotated all ten writers during the run. OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
+A separate 30-second run per build compared the released kpm v0.2.1 to the optimized source build on the same 100-worker workload. Full-roster wire P95 fell from 12.77 ms to 1.60 ms. Daemon CPU went from 6.20% to 6.43% of one core.
+
 Run on an otherwise idle POSIX host with Python 3.8 or later. The macOS measurements also use `ps` and `lsof`. Leave `RUST_LOG` unset to use the same OxMgr log level.
 
 ```sh
