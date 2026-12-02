@@ -92,6 +92,7 @@ def serve(payload, actions, context, origin):
                 redirects.append(self.path)
                 self.send_response(302)
                 self.send_header("Location", f"/asset/{len(redirects)}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if not self.path.startswith("/asset/"):
@@ -111,6 +112,7 @@ def serve(payload, actions, context, origin):
             if action == "reject":
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{len(payload)}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if action == "ignore":
@@ -205,7 +207,7 @@ class InstallTest(unittest.TestCase):
             wrapper.chmod(0o755)
             result = self.run_installer(script, path)
         self.assertFalse(list(self.tmp.iterdir()))
-        self.assertEqual(len(redirects), len(offsets))
+        self.assertEqual(len(redirects), len(offsets), result.stderr)
         return result, offsets
 
     def run_installer(self, script=None, path=None):
