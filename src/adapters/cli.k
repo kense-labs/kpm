@@ -1,15 +1,24 @@
-// kpm command line. Process commands talk to the daemon. Config commands edit kpm.kcl.
+// CLI parsing, local configuration edits, and calls to the daemon.
 
 import std;
 import os;
 import json;
 import net;
-import .util;
-import .model;
-import .engine;
-import .server;
-import .actions;
-import .native;
+import shared.text;
+import shared.json;
+import domain.catalog;
+import application.supervisor;
+import application.lifecycle;
+import application.configuration;
+import adapters.control.endpoint;
+import adapters.control.server;
+import adapters.control.program_json;
+import infrastructure.config.repository;
+import infrastructure.config.supervisor_ini;
+import infrastructure.ota;
+import infrastructure.posix.paths;
+import infrastructure.posix.process;
+import infrastructure.posix.ffi;
 
 namespace kpm;
 
@@ -42,7 +51,7 @@ fn say_err(msg: u8[:]) {
 }
 
 fn usage() {
-    write_stderr("kpm 0.1.0 — process manager\n");
+    write_stderr(str("kpm ", VERSION, " — process manager\n"));
     write_stderr("usage: kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND\n");
     write_stderr("  daemon                         run the supervisor in the foreground\n");
     write_stderr("  check                          load config and print the start order\n");
@@ -826,7 +835,7 @@ fn main_cli() -> i64 {
         else if a == "--async" { opt_async = true; }
         else if a == "--help" || a == "-h" { usage(); return 0; }
         else if a == "--version" {
-            write_stdout("kpm 0.1.0\n");
+            write_stdout(str("kpm ", VERSION, "\n"));
             flush_stdout();
             return 0;
         } else if starts_with(a, "--") { say_err(str("unknown flag ", a)); return 2; }
@@ -839,7 +848,7 @@ fn main_cli() -> i64 {
     i += 1;
     if !valid_command_arity(command, i) { return 2; }
     if command[..] == "version" {
-        write_stdout("kpm 0.1.0\n");
+        write_stdout(str("kpm ", VERSION, "\n"));
         flush_stdout();
         return 0;
     }

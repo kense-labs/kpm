@@ -190,15 +190,31 @@ For troubleshooting, run `doctor`, check `run/daemon.log`, and inspect `--json i
 
 ## Development and tests
 
+### Project layout
+
+| Path | Responsibility |
+| --- | --- |
+| [`src/domain/`](src/domain/) | Program specifications, dependency ordering, worker naming, Cron, and restart policy. These modules use no file, network, or process I/O. |
+| [`src/application/`](src/application/) | The supervisor owns live workers and their effective program snapshots. This layer plans lifecycle operations and reconciles saved configuration with the runtime. |
+| [`src/adapters/`](src/adapters/) | CLI commands, the JSON control protocol, endpoint discovery, and the HTTP dashboard. |
+| [`src/infrastructure/`](src/infrastructure/) | KCL storage, Supervisor INI import, POSIX process launch, logging, and artifact downloads. |
+| [`src/shared/`](src/shared/) | Byte strings, command parsing, and JSON encoding shared by other modules. |
+| [`tests/`](tests/), [`examples/`](examples/), [`tools/`](tools/) | Component and end-to-end tests, sample configurations, and standalone utilities. |
+
+A **program** is the desired configuration. A **worker** is one supervised instance with the configuration version it is running. A **group** selects programs for a shared operation. Changes to dependency ordering, matching schedules, or restart policy belong in the domain layer. The application layer supplies runtime inputs such as timestamps and invokes infrastructure operations. Infrastructure modules depend on the domain and shared code, so control protocol changes stay at the edge.
+
+### Run the checks
+
 Run from the checkout. The end-to-end suite builds its own binary and helpers unless `KPM_BIN` points to a prebuilt binary.
 
 ```sh
 export KPM_K=/path/to/k
 "$KPM_K" run ./check.k
 
-# Against an installed build. Python 3 is required for the load test.
-python3 test_load.py "$HOME/.local/bin/kpm" --seconds 30
-python3 test_load.py "$HOME/.local/bin/kpm" --seconds 3600
+# Check module boundaries and run load tests against an installed binary.
+python3 tests/architecture.py
+python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 30
+python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 ```
 
 The load test runs 100 workers, including 10 log writers, and 20 status clients. Its acceptance targets are status P95 ≤ 200 ms, supervision loop P99 ≤ 250 ms, and RSS variation ≤ 8 MiB, with file descriptors returning near baseline and zero log disk errors.

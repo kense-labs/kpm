@@ -1,0 +1,1 @@
+c_sources = ["infrastructure/posix/native.c"];

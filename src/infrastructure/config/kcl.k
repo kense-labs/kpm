@@ -4,7 +4,7 @@
 
 import std;
 import os;
-import .util;
+import shared.text;
 
 namespace kpm;
 

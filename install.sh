@@ -121,8 +121,8 @@ else
     K_HOME="$download_dir/k-home" K_STDLIB="$compiler_dir/stdlib" \
         "$compiler_dir/k" build --offline -O1 -o "$build_dir/kpm" "$source_dir/kpm.k"
 fi
-cc -O2 -o "$build_dir/kpm-runas" "$source_dir/runas.c"
-cc -O2 -o "$build_dir/kpm-detach" "$source_dir/detach.c"
+cc -O2 -o "$build_dir/kpm-runas" "$source_dir/src/infrastructure/posix/runas.c"
+cc -O2 -o "$build_dir/kpm-detach" "$source_dir/src/infrastructure/posix/detach.c"
 "$build_dir/kpm" --version
 
 # Publish a single symlink after the executable and both helpers are ready.

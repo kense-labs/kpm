@@ -190,15 +190,31 @@ kpm --root /path/to/instance list
 
 ## 开发与测试
 
+### 项目结构
+
+| 路径 | 职责 |
+| --- | --- |
+| [`src/domain/`](src/domain/) | 程序规格、依赖排序、实例命名、Cron 和重启策略。领域模块不执行文件、网络或进程 I/O。 |
+| [`src/application/`](src/application/) | 维护运行实例和它们的生效配置，编排启停与重启，将已保存的配置与运行状态协调起来。 |
+| [`src/adapters/`](src/adapters/) | CLI、JSON 控制协议、控制端点发现和 HTTP 状态页。 |
+| [`src/infrastructure/`](src/infrastructure/) | KCL 存储、Supervisor INI 导入、POSIX 进程启动、日志和制品下载。 |
+| [`src/shared/`](src/shared/) | 可复用的字节字符串、命令解析和 JSON 编码。 |
+| [`tests/`](tests/)、[`examples/`](examples/)、[`tools/`](tools/) | 组件和端到端测试、示例配置以及独立辅助工具。 |
+
+**程序**是期望配置，**实例**是受监督的运行单元，保留当前生效的配置版本，**组**用于批量选择程序。依赖排序、调度匹配和重启策略在领域层实现。应用层提供时钟等运行输入并调用基础设施。基础设施依赖领域和共享模块，控制协议的变动集中在适配层。
+
+### 运行测试
+
 在源码目录运行。端到端套件会自行构建二进制和辅助程序，也可以用 `KPM_BIN` 指向现有的 kpm。
 
 ```sh
 export KPM_K=/path/to/k
 "$KPM_K" run ./check.k
 
-# 对安装后的版本运行负载测试，需要 Python 3。
-python3 test_load.py "$HOME/.local/bin/kpm" --seconds 30
-python3 test_load.py "$HOME/.local/bin/kpm" --seconds 3600
+# 检查模块依赖边界，并对已安装版本运行负载测试。
+python3 tests/architecture.py
+python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 30
+python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 ```
 
 负载测试运行 100 个实例，其中 10 个持续写日志，另有 20 个并发状态查询客户端。验收线为查询 P95 ≤ 200 ms、监督循环 P99 ≤ 250 ms、RSS 波动 ≤ 8 MiB、文件描述符恢复至接近基线，且日志磁盘错误为 0。
