@@ -1,0 +1,208 @@
+# kpm
+
+[English](README.md) · 简体中文
+
+kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux 进程管理器。它能按依赖顺序启动服务、运行定时任务、重启异常退出的进程，并提供实例状态和日志。
+
+[安装](#安装) · [快速开始](#快速开始) · [CLI 操作手册](#cli-操作手册) · [配置与运维](#配置与运维) · [开发与测试](#开发与测试)
+
+## 安装
+
+从新克隆的仓库一键安装。
+
+```sh
+git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
+```
+
+脚本支持 **macOS 和基于 glibc 的 Linux**，架构为 **arm64 和 x86_64**。Windows 用户可在 WSL 2 下使用 Linux 发行版。默认安装需要 `git`、`curl`、`tar` 和 C 工具链。macOS 可用 `xcode-select --install` 安装命令行开发工具。Debian 或 Ubuntu 可用 `sudo apt install build-essential git curl ca-certificates` 安装构建依赖。
+
+[install.sh](install.sh) 下载固定版本的 K v0.2.2，校验压缩包的 SHA-256，再构建 kpm 和两个辅助程序。默认入口为 `~/.local/bin/kpm`。用 `--prefix DIR` 指定安装位置，或设置 `KPM_K` 使用本地兼容的 K 编译器，跳过下载。
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+kpm version
+
+# 在源码目录内使用现有编译器，并指定安装前缀。
+KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
+```
+
+安装器把每次构建放在 `PREFIX/libexec/kpm` 下，并在全部构建成功后切换 `PREFIX/bin/kpm` 的软链接。用户的配置和 Shell 启动文件保持原样。如果终端找不到 `kpm`，请把 `PREFIX/bin` 加入 `PATH`，或直接用完整路径调用。
+
+## 快速开始
+
+用临时目录创建独立实例，由操作系统分配空闲的控制端口。
+
+```sh
+export KPM_ROOT="$(mktemp -d /tmp/kpm-demo.XXXXXX)"
+printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+
+kpm add --name demo --no-autostart --startsecs 0 -- \
+  /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
+kpm check
+kpm start demo
+kpm list
+kpm logs demo --tail 20
+kpm --json info demo
+kpm shutdown
+```
+
+`start` 会在需要时启动本地后台 daemon。daemon 自身的输出位于 `$KPM_ROOT/run/daemon.log`，示例进程的输出位于 `$KPM_ROOT/logs/demo.log`。
+
+## CLI 操作手册
+
+```text
+kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND
+```
+
+全局选项放在子命令前。用 `add` 或 `update` 传入子进程的可执行文件和参数时，把它们放在 `--` 后。
+
+| 全局选项 | 用途 |
+| --- | --- |
+| `--root DIR` | 指定实例目录。缺省时依次使用 `KPM_ROOT`、`$HOME/.kpm`，没有 `HOME` 时使用 `./.kpm`。 |
+| `--server HOST:PORT` | 连接已有的控制端点，例如 `127.0.0.1:10086` 或 `[::1]:10086`。指定端点后会跳过本地 daemon 启动。 |
+| `--token TOKEN` | daemon 配置了 token 时，用于验证控制请求。 |
+| `--json` | 以 JSON 输出 daemon 响应。`check` 等本地命令仍输出文本。`list` 和 `logs` 也接受放在子命令后的 `--json`。 |
+| `--async` | 让 `start`、`stop`、`restart`、`remove` 或 `ota` 先返回操作 ID，用 `operation ID` 查询结果。 |
+| `-h`、`--help` | 显示命令摘要。也可以运行 `kpm help`。 |
+| `--version` | 显示 CLI 版本，也可以运行 `kpm version`。 |
+
+### 子命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `daemon` | 在前台运行守护进程，适合交给系统服务管理器或观察诊断输出。 |
+| `check` | 校验本地配置，按依赖顺序输出程序名。 |
+| `doctor` | 检查本地配置、监听地址、token 设置、daemon 是否可用以及程序数量。 |
+| `list`、`ls` | 列出当前实例及其状态。 |
+| `add [OPTIONS] -- COMMAND [ARG ...]` | 新建程序。在线新增时按 `autostart` 决定是否立即启动，离线新增在 daemon 下次启动时生效。 |
+| `update NAME [OPTIONS] [-- COMMAND [ARG ...]]` | 保存程序配置。重启受影响的实例后应用新启动配置。 |
+| `start TARGET` | 启动目标及其依赖，恢复显式停止后暂停的调度。 |
+| `stop TARGET` | 停止目标并暂停调度。按程序停止时，先逆序停止依赖该程序的下游程序。 |
+| `restart TARGET` | 重启选中的实例。按程序重启会应用实例布局变化，并恢复此前在运行的下游程序。 |
+| `remove TARGET [--cascade]`、`rm TARGET [--cascade]` | 从配置删除程序、`@组名` 或 `all`。`--cascade` 同时删除依赖目标的下游程序。 |
+| `logs TARGET [--tail N]` | 跨当前日志和轮转文件查看每个实例的末尾 `N` 行，默认 100 行。 |
+| `info [TARGET]` | 查看指定目标的实例详情。JSON 包含 `config_version` 和 `desired_version`。 |
+| `status` | 显示 daemon PID、实际端口、版本、实例数量、进行中的操作，以及控制循环和日志计数。 |
+| `operation [ID]` | 查询指定操作或最近一次操作。状态为 `pending`、`succeeded` 或 `failed`。daemon 保留最近 32 个已完成结果。 |
+| `reload` | 在空闲时重新读取 `kpm.kcl`。仍有子进程或启动前钩子在运行时可能返回 `busy`。变更监听地址或端口需要重启 daemon。 |
+| `shutdown` | 按依赖逆序停止实例和 daemon，默认全局截止时间为 10 秒。 |
+| `import supervisor FILE [--dry-run] [--replace]` | 导入受支持的 Supervisor 配置。`--dry-run` 输出转换的 KCL，`--replace` 更新同名程序。 |
+| `ota URL` | 下载 HTTPS 文件到 `ROOT/run/ota.fetch`，限制 20 秒和 64 MiB。下载后可另行安装。 |
+| `version`、`help` | 显示版本或命令摘要。 |
+
+`start`、`stop`、`restart`、`logs` 和 `info` 支持程序名、实例名、`@组名` 和 `all`。建议用引号包裹组目标，例如 `'@edge'`。未指定 `--server` 时，`list`、`info`、`logs`、`status`、`start`、`stop`、`restart` 和符合条件的 `ota` 会在需要时启动本地 daemon。编辑配置时优先交给在线 daemon，离线时使用相同的实例锁更新文件。
+
+退出码 `0` 表示成功，或 daemon 已接受异步请求。`1` 表示操作失败，`2` 表示用法错误。`operation` 查询成功时也可能返回 `state: failed`，脚本应读取状态字段来判断操作结果。
+
+### 程序选项
+
+| 选项 | 用途和默认值 |
+| --- | --- |
+| `--name NAME` | `add` 的程序名，默认为可执行文件的基本名。`update` 的第一个参数是现有程序名。 |
+| `--cwd DIR` | 工作目录。相对路径以实例根目录为准。 |
+| `--env KEY=VALUE` | 添加环境变量，可重复使用。 |
+| `--autostart`、`--no-autostart` | 启用或关闭初始启动，默认启用。设为 `--no-autostart` 的定时任务到期仍会运行。 |
+| `--autorestart unexpected\|true\|false` | 根据退出码决定是否重启、退出后总是重启，或保持退出状态。默认 `unexpected`。 |
+| `--exitcodes CODES` | 逗号分隔的 1 到 8 个预期退出码，默认 `0`。 |
+| `--startsecs N` | 持续运行达到该秒数后视为就绪，默认 1 秒。 |
+| `--stopsecs N` | 强制停止前的宽限时间，默认 5 秒。 |
+| `--numprocs N` | 创建 1 到 64 个实例，默认 1 个。 |
+| `--process-name TEMPLATE` | 实例命名模板，支持 `{name}`、`{num}`、`{total}` 和 `{group}`。 |
+| `--group NAME` | 加入进程组，可通过 `@NAME` 选择。 |
+| `--depends NAME` | 要求另一程序先就绪，可重复指定。 |
+| `--pre-start CMD` | 启动前执行钩子。钩子成功后才启动实例。 |
+| `--post-start CMD`、`--post-stop CMD` | 就绪后或收到停止请求并退出后，后台执行对应钩子。 |
+| `--every-secs N` | 按时间间隔再次运行，`0` 关闭间隔调度。 |
+| `--cron EXPR` | 按 UTC 调度。五段精确到分钟，六段的首段为秒。 |
+| `--health-cmd CMD` | 健康检查命令，检查成功时实例标记为 `HEALTHY`。 |
+| `--health-every N` | 健康检查间隔，默认 5 秒。 |
+| `--backoff-ms N` | 失败重试的初始退避毫秒数，默认 1,000。 |
+| `--retry-limit N` | 限制启动失败次数。`0` 表示继续由抖动策略限制。 |
+| `--priority N` | 已满足依赖的程序按数值从小到大启动，默认 999。 |
+| `--user USER` | 用指定系统账号运行程序、程序钩子和健康检查。切换身份需要 daemon 有相应权限。 |
+
+`--` 后提供的新命令会替换原可执行文件和参数。`update --env` 与 `update --depends` 会追加条目。删除条目时编辑 KCL，待实例停止后重载。扩缩容或更改实例名需执行程序级重启。
+
+### 常用操作
+
+```sh
+# 保存并应用程序配置。
+kpm update web --startsecs 2 --numprocs 3
+kpm restart web
+kpm --json info web
+
+# 提交异步重启并查看最近一个操作的结果。
+kpm --json --async restart web
+kpm --json operation
+
+# 停止组内程序，然后预览和执行 Supervisor 导入。
+kpm stop '@edge'
+kpm import supervisor examples/supervisor.ini --dry-run
+kpm import supervisor examples/supervisor.ini --replace
+
+# 手动修改配置后，在全体实例停止时校验并重载。
+kpm stop all
+kpm check
+kpm reload
+kpm start web
+```
+
+Supervisor 导入支持 `command`、`directory`、`autostart`、`autorestart`、`startsecs`、`stopwaitsecs`、`numprocs`、`priority`、`startretries`、`user`、`cron`、`stdout_logfile`、`process_name`、`exitcodes`、`environment` 和组成员关系。参数及环境变量中的引号用于保留值边界。示例 INI 指定 `user=nobody`，请先查看 dry-run 输出，在启动前确认使用哪个账号。
+
+## 配置与运维
+
+可从 [examples/stack.kcl](examples/stack.kcl) 开始。实例根目录包含 `kpm.kcl` 和 `run/`，默认把实例日志写入 `logs/`。程序和日志的相对路径以根目录为准。支持的 KCL 区块为 `server`、`storage`、`program` 和 `event_hook`。字符串可以使用 `env("NAME")` 和 `concat(...)`。`event_hook` 以 daemon 身份运行，从标准输入读取 JSON。程序或钩子需要管道或重定向时，请显式调用 Shell。
+
+默认监听 `127.0.0.1:10086`。在 `server` 中把端口设为 `0` 后，由操作系统分配端口，可通过 `status` 查询。Unix socket 位于 `run/k.sock`，权限为 `0600`。控制协议每次发送一行 JSON 请求，返回一行 JSON 响应。`GET /` 提供状态页。`GET /logs/PROGRAM` 升级为 WebSocket 后会以二进制帧发送新增输出。非回环监听要求配置 token。HTTP 和 WebSocket 请求用 `Authorization: Bearer TOKEN` 认证。TCP 监听使用明文传输，远程访问时请使用可信网络或加密隧道。
+
+进程状态包括 `STOPPED`、`STARTING`、`RUNNING`、`HEALTHY`、`STOPPING`、`BACKOFF`、`EXITED` 和 `FATAL`。依赖实例须通过 `startsecs` 并达到 `RUNNING` 或 `HEALTHY`，下游才会启动。显式 `stop` 暂停间隔任务和 Cron，显式 `start` 恢复。Cron 按 UTC 匹配。日和周同时受限时，匹配任一项即可。同一实例在同一时间槽最多运行一次。
+
+stdout 和 stderr 合并写入日志，达到 1 MiB 时轮转并保留一个 `.1` 文件。磁盘日志和 WebSocket 帧保留原始字节。JSON 日志文本将无效 UTF-8 字节替换为 `�`。控制请求和配置文件的上限均为 1 MiB，日志查询的原始内容上限为 2 MiB，每份配置最多有 4,096 个实例。
+
+### 环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `KPM_ROOT` | CLI 的默认实例根目录。 |
+| `KPM_K` | 指定安装器和测试套件使用的 K 编译器。 |
+| `KPM_BIN` | 让端到端测试使用已有的 kpm 二进制。 |
+| `KPM_RUNAS`、`KPM_DETACH` | 覆盖子进程启动器和 daemon 分离工具的路径。默认从 kpm 实际二进制所在目录查找。 |
+| `KPM_OTA_CA` | `ota` 使用的 CA 证书包路径，默认使用系统 CA。 |
+| `KPM_PROGRAM`、`KPM_PROCESS_NAME`、`KPM_PROCESS_NUM`、`KPM_PROCESS_TOTAL` | daemon 注入的实例元数据，实例编号从 0 开始。 |
+
+### 升级、回退和卸载
+
+更换安装版本前，先关停每个受影响实例根目录的 daemon。需要回退时，先记录当前软链接的目标。
+
+```sh
+readlink "$HOME/.local/bin/kpm"
+kpm --root /path/to/instance shutdown
+
+# 在更新后的源码目录执行。
+./install.sh
+kpm --root /path/to/instance check
+kpm --root /path/to/instance list
+```
+
+回退时先关停当前 daemon，把 `PREFIX/bin/kpm` 指向此前记录的目标，再执行 `check` 并启动 daemon。迁移前请保留一份 `kpm.kcl` 备份。早期 JSON 配置需要备份并转换为 KCL。卸载时先停 daemon，再删除安装软链接和 `PREFIX/libexec/kpm` 下的构建目录。实例数据保留在原根目录。
+
+排查问题时先运行 `doctor`，再查看 `run/daemon.log` 和 `--json info TARGET`。若 `reload` 返回 `busy`，请先停止实例。若监听失败，检查配置中的地址和端口，或为独立实例设置 `port = 0`。
+
+## 开发与测试
+
+在源码目录运行。端到端套件会自行构建二进制和辅助程序，也可以用 `KPM_BIN` 指向现有的 kpm。
+
+```sh
+export KPM_K=/path/to/k
+"$KPM_K" run ./check.k
+
+# 对安装后的版本运行负载测试，需要 Python 3。
+python3 test_load.py "$HOME/.local/bin/kpm" --seconds 30
+python3 test_load.py "$HOME/.local/bin/kpm" --seconds 3600
+```
+
+负载测试运行 100 个实例，其中 10 个持续写日志，另有 20 个并发状态查询客户端。验收线为查询 P95 ≤ 200 ms、监督循环 P99 ≤ 250 ms、RSS 波动 ≤ 8 MiB、文件描述符恢复至接近基线，且日志磁盘错误为 0。
+
+## 许可证
+
+[MIT](LICENSE)。
