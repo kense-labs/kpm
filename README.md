@@ -1,94 +1,208 @@
 # kpm
 
-kpm 是用 K 写成的进程管理器，对标 [schiplat/super](https://github.com/schiplat/super) 的核心契约：一个守护进程拉起子进程，命令行通过本机 TCP 上的一行 JSON 管理它们。它是仓库里的一个 K 程序，不改编译器，也不是 Cordis 插件。
+English · [简体中文](README.zh-CN.md)
 
-默认控制面是 `127.0.0.1:9102`（Super 用 9002，两者可以同时跑）。配置是 JSON，因为 K 标准库有 JSON、没有 TOML。
+kpm is a process supervisor for macOS and Linux, written in [K](https://github.com/kense-labs/klang). It runs dependency-ordered services and scheduled jobs, restarts failed workers, and exposes per-worker logs and process status.
 
-## 和 Super 的对应关系
+[Install](#install) · [Quick start](#quick-start) · [CLI reference](#cli-reference) · [Configuration and operations](#configuration-and-operations) · [Development](#development-and-tests)
 
-| Super | kpm |
-|---|---|
-| 单二进制里的 `superd` 与 `super` | `kpm daemon` 与 `kpm` |
-| TOML 或 REST | `kpm.json`，以及 TCP 上的一行 JSON |
-| `depends_on`、按优先级的启动顺序 | 有。启动带上依赖，停止带上依赖它的程序。依赖要先到 `RUNNING` 或 `HEALTHY`（过了 `startsecs`），还在 `STARTING` 时不会拉起下游 |
-| `numprocs`、`process_name`、`SUPER_PROCESS_NUM` | 有。模板是 `{name}` `{num}` `{total}` `{group}`，环境变量是 `KPM_*` |
-| `autorestart`：`unexpected` / `true` / `false` | 有。信号死亡是 `128+信号`，算作意外退出 |
-| `exitcodes`、`startsecs`、`stopsecs` | 有。未写 `startsecs` 时默认 1 秒（Super 默认 10） |
-| 启动前、启动后、停止后钩子 | 有，同步执行 |
-| 事件钩子（JSON 从标准输入送入） | 有命令钩子。没有 webhook |
-| 进程组 | `@组名` |
-| `import supervisor` | 有，只覆盖常用键 |
-| doctor、list、add、start、stop、restart、remove、logs、info、shutdown | 有 |
-| 抖动窗口 | 有。窗口内退出次数达到阈值则进入 `FATAL` |
-| 令牌 | 配置了 `token` 时每个请求都要带 |
+## Install
 
-明确不做：许可证、插件 C ABI、内嵌 Dashboard、OTA、cgroup 隔离、WebSocket 日志、完整 cron 表达式、Unix 套接字、按 `user` 做 setuid。`user` 只记在配置里。`health_cmd` 只把状态从 `RUNNING` 标成 `HEALTHY`，不作为启动门槛。`every_secs` 是按秒的间隔，不是 cron。日志追加到文件，超过 1MiB 时改名为 `.1`；内存里只留最近约 32KiB。
+Install from a fresh checkout with one command.
 
-## 命令
-
-全局选项写在子命令前面：`--root DIR`、`--server HOST:PORT`、`--token TOKEN`、`--json`。
-
+```sh
+git clone --depth 1 https://github.com/kense-labs/kpm.git && ./kpm/install.sh
 ```
-kpm daemon
-kpm check
-kpm doctor
-kpm list
-kpm add [--name NAME] [--cwd DIR] [--env K=V] [--no-autostart]
-        [--autorestart unexpected|true|false] [--exitcodes 0,1]
-        [--startsecs N] [--stopsecs N] [--numprocs N]
-        [--process-name TPL] [--group G] [--depends NAME]
-        [--pre-start CMD] [--post-start CMD] [--post-stop CMD]
-        [--every-secs N] [--health-cmd CMD] [--health-every N]
-        [--backoff-ms N] [--retry-limit N] [--priority N] [--user USER]
-        -- COMMAND ARG...
-kpm update NAME [同样的标志]
-kpm start|stop|restart TARGET
-kpm remove TARGET
-kpm logs TARGET [--tail N]
-kpm info [TARGET]
-kpm status
-kpm reload
-kpm shutdown
-kpm import supervisor FILE [--dry-run] [--replace]
+
+The script targets **macOS and glibc-based Linux**, on **arm64 and x86_64**. On Windows, use a Linux distribution under WSL 2. For the default install, provide `git`, `curl`, `tar`, and a C toolchain on `PATH`. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if needed. On Debian or Ubuntu, the build prerequisites can be installed with `sudo apt install build-essential git curl ca-certificates`.
+
+[install.sh](install.sh) downloads the pinned K v0.2.2 compiler and verifies the archive's SHA-256 before building kpm and its two helpers. The installed command is `~/.local/bin/kpm`. Set `--prefix DIR` for a different location or `KPM_K` to use a compatible local compiler without downloading one.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
 kpm version
+
+# Run from the checkout with an existing compiler and a custom prefix.
+KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
 ```
 
-`TARGET` 可以是程序名、进程名、`all` 或 `@组名`。状态名沿用 Super：`STOPPED`、`STARTING`、`RUNNING`、`HEALTHY`、`STOPPING`、`BACKOFF`、`EXITED`、`FATAL`。
+The installer keeps versioned bundles in `PREFIX/libexec/kpm` and switches the `PREFIX/bin/kpm` symlink after a successful build. It leaves shell profiles and instance data untouched. If `kpm` is unavailable by name, add `PREFIX/bin` to `PATH` in your shell profile or invoke `PREFIX/bin/kpm` directly.
 
-守护进程没在跑时，`add`、`update`、`remove`、`import` 只改 `kpm.json`。它在跑时，这些修改走 TCP，由守护进程写回配置。`reload` 在仍有子进程时拒绝。导入时如果守护进程还在，需要先停掉再 `kpm reload`。
+## Quick start
 
-根目录按 `KPM_ROOT`、`--root`、`$HOME/.kpm` 的顺序决定。配置是 `$root/kpm.json`，日志是 `$root/logs/<进程>.log`，pid 是 `$root/run/kpm.pid`。`port` 为 0 时绑定临时端口，并把端口写到 `$root/run/port`，不写回配置。
+This uses a private instance root and asks the OS for a free control port.
 
-## 构建与运行
+```sh
+export KPM_ROOT="$(mktemp -d /tmp/kpm-demo.XXXXXX)"
+printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
 
-本仓库不带 K 编译器。用已经装好的 `k`，下面记为 `$KPM_K`。
+kpm add --name demo --no-autostart --startsecs 0 -- \
+  /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
+kpm check
+kpm start demo
+kpm list
+kpm logs demo --tail 20
+kpm --json info demo
+kpm shutdown
+```
+
+`start` starts a local background daemon when needed. The daemon's own output is in `$KPM_ROOT/run/daemon.log` and the demo worker writes to `$KPM_ROOT/logs/demo.log`.
+
+## CLI reference
+
+```text
+kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND
+```
+
+Put global options before the command. Use `--` before a child executable and its arguments in `add` and `update`.
+
+| Global option | Behavior |
+| --- | --- |
+| `--root DIR` | Use this instance directory. Without the flag, kpm uses `KPM_ROOT`, then `$HOME/.kpm`, then `./.kpm` if `HOME` is unavailable. |
+| `--server HOST:PORT` | Contact an existing control endpoint, for example `127.0.0.1:10086` or `[::1]:10086`. Explicit server mode skips local daemon startup. |
+| `--token TOKEN` | Authenticate control requests when the daemon config sets a token. |
+| `--json` | Write daemon replies as JSON. Local commands such as `check` retain their text output. `list` and `logs` also accept `--json` after the command. |
+| `--async` | Return an operation ID for `start`, `stop`, `restart`, `remove`, or `ota`. Query the outcome with `operation ID`. |
+| `-h`, `--help` | Show the command summary. `kpm help` is also accepted. |
+| `--version` | Print the CLI version. `kpm version` is equivalent. |
+
+### Commands
+
+| Command | Behavior |
+| --- | --- |
+| `daemon` | Keep the supervisor in the foreground. Use this with an external service manager or to watch diagnostics. |
+| `check` | Validate the local configuration and print dependency-ordered program names. |
+| `doctor` | Report local configuration, listener, token setup, daemon availability, and program count. |
+| `list`, `ls` | List current workers and their states. |
+| `add [OPTIONS] -- COMMAND [ARG ...]` | Create a program. Online additions honor `autostart`. Offline additions are applied when the daemon starts. |
+| `update NAME [OPTIONS] [-- COMMAND [ARG ...]]` | Save changes to a program. Restart affected instances to apply their new execution settings. |
+| `start TARGET` | Start the target and required dependencies. Resume its scheduling after an explicit stop. |
+| `stop TARGET` | Stop the target and pause its scheduling. Program-level stops include downstream dependents in reverse dependency order. |
+| `restart TARGET` | Restart selected workers. A program-level restart applies instance layout changes and restores downstream programs that were running. |
+| `remove TARGET [--cascade]`, `rm TARGET [--cascade]` | Remove a program, `@group`, or `all` from configuration. `--cascade` also removes dependent programs. |
+| `logs TARGET [--tail N]` | Show the last `N` lines per worker across current and rotated logs. The default is 100 lines. |
+| `info [TARGET]` | Show worker details for an optional target. JSON includes `config_version` and `desired_version`. |
+| `status` | Report the daemon PID, effective port, version, worker counts, active operations, and loop and log counters. |
+| `operation [ID]` | Query a specific operation or the most recent one. The result state is `pending`, `succeeded`, or `failed`. The daemon retains the last 32 completed results. |
+| `reload` | Reread `kpm.kcl` when idle. A live worker or pre-start hook can produce `busy`. Listener address changes require a daemon restart. |
+| `shutdown` | Stop the daemon and its workers in reverse dependency order. The default global deadline is 10 seconds. |
+| `import supervisor FILE [--dry-run] [--replace]` | Import supported Supervisor settings. `--dry-run` prints the proposed KCL and `--replace` updates existing named programs. |
+| `ota URL` | Fetch an HTTPS artifact into `ROOT/run/ota.fetch`. The fetch is limited to 20 seconds and 64 MiB. The command stages the file for a separate installation step. |
+| `version`, `help` | Print the version or command summary. |
+
+`start`, `stop`, `restart`, `logs`, and `info` accept a program name, a worker name, `@GROUP`, or `all`. Quote group targets, such as `'@edge'`. Without `--server`, `list`, `info`, `logs`, `status`, `start`, `stop`, `restart`, and a valid `ota` request start the daemon if necessary. Config edits use the running daemon when available and otherwise update the file under the same instance lock.
+
+Exit code `0` means the command succeeded or the daemon accepted an asynchronous request. `1` means an operational failure, and `2` means invalid CLI usage. For `operation`, a successful lookup can return `state: failed`. Inspect the state field when scripting operation results.
+
+### Program options
+
+| Option | Behavior and default |
+| --- | --- |
+| `--name NAME` | Name for `add`. Defaults to the executable's basename. `update` takes the existing name as its first argument. |
+| `--cwd DIR` | Worker directory. Relative paths are resolved from the instance root. |
+| `--env KEY=VALUE` | Add a worker environment variable. Repeat for multiple variables. |
+| `--autostart`, `--no-autostart` | Enable or disable initial startup. Enabled by default. Scheduled jobs can still run when due with `--no-autostart`. |
+| `--autorestart unexpected\|true\|false` | Restart based on exit status, restart after exits, or leave the worker exited. Default `unexpected`. |
+| `--exitcodes CODES` | Comma-separated list of 1–8 expected exit codes. Default `0`. |
+| `--startsecs N` | Time a worker must survive before becoming ready. Default 1 second. |
+| `--stopsecs N` | Grace period before a forced stop. Default 5 seconds. |
+| `--numprocs N` | Worker count from 1 to 64. Default 1. |
+| `--process-name TEMPLATE` | Worker name pattern. Supports `{name}`, `{num}`, `{total}`, and `{group}`. |
+| `--group NAME` | Make the program addressable through `@NAME`. |
+| `--depends NAME` | Require another program to be ready. Repeat for multiple dependencies. |
+| `--pre-start CMD` | Run a hook that must succeed before the worker launches. |
+| `--post-start CMD`, `--post-stop CMD` | Run background hooks after readiness or a requested stop. |
+| `--every-secs N` | Run a scheduled worker again after an interval. `0` disables the interval. |
+| `--cron EXPR` | Run on matching UTC slots. Use five fields for minute resolution or six with seconds first. |
+| `--health-cmd CMD` | Run a health probe. Success marks the worker `HEALTHY`. |
+| `--health-every N` | Health probe interval. Default 5 seconds. |
+| `--backoff-ms N` | Initial restart backoff in milliseconds. Default 1,000. |
+| `--retry-limit N` | Limit startup failures. `0` leaves the flapping policy in effect. |
+| `--priority N` | Start order among eligible programs. Lower values go first. Default 999. |
+| `--user USER` | Use this OS account for the worker and its hooks and health probes. Switching users requires suitable daemon privileges. |
+
+A new command after `--` replaces the executable and argument list. `update --env` and `update --depends` append entries. To remove existing entries, edit the KCL and reload while idle. Use a program-level restart after resizing a program or changing its instance names.
+
+### Common workflows
+
+```sh
+# Apply saved changes to a program.
+kpm update web --startsecs 2 --numprocs 3
+kpm restart web
+kpm --json info web
+
+# Request a restart and look up its outcome.
+kpm --json --async restart web
+kpm --json operation
+
+# Stop a group explicitly, then preview a Supervisor migration.
+kpm stop '@edge'
+kpm import supervisor examples/supervisor.ini --dry-run
+kpm import supervisor examples/supervisor.ini --replace
+
+# Reload a manually edited config once workers have stopped.
+kpm stop all
+kpm check
+kpm reload
+kpm start web
+```
+
+The importer covers `command`, `directory`, `autostart`, `autorestart`, `startsecs`, `stopwaitsecs`, `numprocs`, `priority`, `startretries`, `user`, `cron`, `stdout_logfile`, `process_name`, `exitcodes`, `environment`, and group membership. It decodes argument quoting and quoted environment values. The demo Supervisor file specifies `user=nobody`. Review the dry-run and choose the intended account before starting it.
+
+## Configuration and operations
+
+Start with [examples/stack.kcl](examples/stack.kcl). A root contains `kpm.kcl`, the `run/` directory, and logs under `logs/` by default. Relative program and log paths resolve from the root. The KCL subset accepts `server`, `storage`, `program`, and `event_hook` blocks. Strings can use `env("NAME")` and `concat(...)`. An `event_hook` receives JSON on standard input and runs as the daemon account. For pipelines or redirection in a program or hook, call a shell explicitly.
+
+The default listener is `127.0.0.1:10086`. Set `server.port = 0` for an OS-assigned port and use `status` to discover it. kpm also creates a local socket at `run/k.sock` with permissions `0600`. The control protocol uses one JSON line per request and response. `GET /` serves the status dashboard. A WebSocket upgrade at `GET /logs/PROGRAM` streams new output in binary frames. A non-loopback listener requires a token. For authenticated HTTP or WebSocket requests, send `Authorization: Bearer TOKEN`. The TCP listener uses plaintext, so use a trusted network or an encrypted tunnel for remote access.
+
+Workers can be `STOPPED`, `STARTING`, `RUNNING`, `HEALTHY`, `STOPPING`, `BACKOFF`, `EXITED`, or `FATAL`. Dependencies wait for workers to reach `RUNNING` or `HEALTHY` after `startsecs`. An explicit stop pauses intervals and Cron until an explicit start. Five-field Cron uses UTC minutes, and six-field Cron starts with seconds. If both day-of-month and day-of-week are restricted, either can match. Each instance runs at most once per matching slot.
+
+Log files contain stdout and stderr and rotate at 1 MiB, keeping one `.1` file. Disk logs and WebSocket frames preserve bytes. The text in JSON log replies replaces invalid UTF-8 bytes with `�`. Control requests and configuration files are capped at 1 MiB, raw log query results at 2 MiB, and a configuration at 4,096 instances.
+
+### Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `KPM_ROOT` | Default instance root for the CLI. |
+| `KPM_K` | Compiler override for the installer and test suite. |
+| `KPM_BIN` | Use a prebuilt binary in the end-to-end suite. |
+| `KPM_RUNAS`, `KPM_DETACH` | Override paths to the worker launcher and daemon detacher. Normally they are located beside the real kpm executable. |
+| `KPM_OTA_CA` | Path to the CA certificate bundle used for `ota`. System CAs are used by default. |
+| `KPM_PROGRAM`, `KPM_PROCESS_NAME`, `KPM_PROCESS_NUM`, `KPM_PROCESS_TOTAL` | Worker metadata supplied by the daemon. Instance numbering starts at 0. |
+
+### Upgrade, rollback, and uninstall
+
+Shut down the daemon for each affected root before changing the installed bundle. Record the installed symlink target if you want to be able to roll back.
+
+```sh
+readlink "$HOME/.local/bin/kpm"
+kpm --root /path/to/instance shutdown
+
+# In the updated checkout.
+./install.sh
+kpm --root /path/to/instance check
+kpm --root /path/to/instance list
+```
+
+For a rollback, shut down the current daemon and point `PREFIX/bin/kpm` back to the saved target, then run `check` and start the daemon again. Keep a copy of `kpm.kcl` before a migration, especially when upgrading an older build that used JSON configuration. To uninstall, shut down the daemon and remove the symlink and its bundles under `PREFIX/libexec/kpm`. Instance data stays in its configured root.
+
+For troubleshooting, run `doctor`, check `run/daemon.log`, and inspect `--json info TARGET`. If `reload` reports `busy`, stop the workers before reloading. If a bind fails, check the configured address and port or use `port = 0` for an isolated instance.
+
+## Development and tests
+
+Run from the checkout. The end-to-end suite builds its own binary and helpers unless `KPM_BIN` points to a prebuilt binary.
 
 ```sh
 export KPM_K=/path/to/k
-"$KPM_K" build --offline -O1 -o "$HOME/bin/kpm" kpm.k
-mkdir -p /tmp/kpm-demo
-cp examples/stack.json /tmp/kpm-demo/kpm.json
-"$HOME/bin/kpm" --root /tmp/kpm-demo daemon
+"$KPM_K" run ./check.k
+
+# Against an installed build. Python 3 is required for the load test.
+python3 test_load.py "$HOME/.local/bin/kpm" --seconds 30
+python3 test_load.py "$HOME/.local/bin/kpm" --seconds 3600
 ```
 
-另一个终端：
+The load test runs 100 workers, including 10 log writers, and 20 status clients. Its acceptance targets are status P95 ≤ 200 ms, supervision loop P99 ≤ 250 ms, and RSS variation ≤ 8 MiB, with file descriptors returning near baseline and zero log disk errors.
 
-```sh
-"$HOME/bin/kpm" --root /tmp/kpm-demo list
-"$HOME/bin/kpm" --root /tmp/kpm-demo check
-"$HOME/bin/kpm" --root /tmp/kpm-demo import supervisor examples/supervisor.ini --dry-run
-"$HOME/bin/kpm" --root /tmp/kpm-demo shutdown
-```
+## License
 
-## 端到端测试
-
-`check.k` 是入口，不是 `k test` 会收集的 `*_test.k`。它先检查配置、依赖顺序和重启策略，再编译并拉起真实的 `kpm daemon`，只用另一进程里的 `kpm` 命令走 TCP：错误令牌、`add`、`start`、日志里出现 `/bin/echo` 的输出、`stop`、`shutdown`。依赖和连续失败用 `/bin/sleep` 与 `/bin/sh`。成功时打印一行 `ok`。
-
-在克隆下来的仓库根目录执行：
-
-```sh
-export KPM_K=/path/to/k
-"$KPM_K" run check.k
-```
-
-`KPM_K` 指向 `k` 可执行文件。已有编好的 kpm 时可以设置 `KPM_BIN`，测试就不再次编译守护进程。
+[MIT](LICENSE).

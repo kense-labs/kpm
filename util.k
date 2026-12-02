@@ -90,13 +90,18 @@ fn parse_i64(s: u8[:]) -> i64, bool {
         if i == s.len { return 0, false; }
     }
     var n: i64 = 0;
+    let limit = if sign < 0 { -9223372036854775807 - 1 } else { -9223372036854775807 };
     while i < s.len {
         let c = s[i];
         if c < '0' || c > '9' { return 0, false; }
-        n = n * 10 + c - 48;
+        let digit = c - 48;
+        if n < limit / 10 { return 0, false; }
+        n *= 10;
+        if n < limit + digit { return 0, false; }
+        n -= digit;
         i += 1;
     }
-    return n * sign, true;
+    return if sign < 0 { n } else { -n }, true;
 }
 
 fn same_word(a: u8[:], b: u8[:]) -> bool {
@@ -215,53 +220,75 @@ fn cstr_has(buf: u8[:], n: i64, want: u8[:]) -> bool {
     return false;
 }
 
-fn split_command_line(line: u8[:], cmd: Str&, args: Str&, nargs: i64&) {
-    str_clear(cmd);
-    str_clear(args);
-    nargs = 0;
-    var tok: u8[>..] = [];
-    var i = 0;
-    var quote = false;
-    var any = false;
-    while i < line.len {
-        let c = line[i];
-        if !quote && (c == ' ' || c == '\t') {
-            if any {
-                if cmd.n == 0 { str_set(cmd, tok); }
-                else { str_append_cstr(args, tok); nargs += 1; }
-                tok.clear();
-                any = false;
+fn has_nul(s: u8[:]) -> bool {
+    for byte in s { if byte == 0 { return true; } }
+    return false;
+}
+
+fn valid_env_key(s: u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for byte in s { if byte == 0 || byte == '=' { return false; } }
+    return true;
+}
+
+fn valid_env_assignment(s: u8[:]) -> bool {
+    let key, value, ok = split_once(s, '=');
+    return ok && valid_env_key(key) && !has_nul(value);
+}
+
+// Decode quotes and escapes without expanding shell variables or commands.
+fn read_quoted(s: u8[:], at: i64&, out: u8[>..]&, whole: bool) -> bool {
+    out.clear();
+    var quote: u8 = 0;
+    while at < s.len {
+        let c = s[at];
+        if c == 0 { return false; }
+        if quote == 0 && !whole && (c == ' ' || c == '\t') { break; }
+        at += 1;
+        if c == quote { quote = 0; continue; }
+        if quote == 0 && (c == '"' || c == '\'') { quote = c; continue; }
+        if c == '\\' && quote != '\'' {
+            if at == s.len || s[at] == 0 { return false; }
+            let next = s[at];
+            if quote == 0 || next == '"' || next == '\\' || next == '$' || next == 96 {
+                out.push(next);
+                at += 1;
+                continue;
             }
-            i += 1;
-            continue;
         }
-        if c == '"' { quote = !quote; any = true; i += 1; continue; }
-        if c == '\\' && i + 1 < line.len {
-            i += 1;
-            tok.push(line[i]);
-            any = true;
-            i += 1;
-            continue;
-        }
-        tok.push(c);
-        any = true;
-        i += 1;
+        out.push(c);
     }
-    if any {
-        if cmd.n == 0 { str_set(cmd, tok); }
-        else { str_append_cstr(args, tok); nargs += 1; }
+    return quote == 0;
+}
+
+fn command_words(line: u8[:], argv: u8[>..]&, nargs: i64&) -> bool {
+    argv.clear();
+    nargs = 0;
+    var at = 0;
+    var word: u8[>..] = [];
+    while at < line.len {
+        if line[at] == ' ' || line[at] == '\t' { at += 1; continue; }
+        if !read_quoted(line, at, word, false) || (nargs == 0 && word.len == 0) { return false; }
+        append_cstr(argv, word);
+        nargs += 1;
     }
+    return nargs > 0;
+}
+
+fn split_command_line(line: u8[:], cmd: Str&, args: Str&, nargs: i64&) -> bool {
+    var argv: u8[>..] = [];
+    if !command_words(line, argv, nargs) { return false; }
+    var first: u8[>..] = [];
+    nth_cstr(argv, 0, first);
+    str_set(cmd, first);
+    str_set(args, argv[first.len + 1..]);
+    nargs -= 1;
+    return true;
 }
 
 fn command_argv(line: u8[:], argv: u8[>..]&) -> bool {
-    var cmd = Str {};
-    var args = Str {};
-    var nargs: i64 = 0;
-    split_command_line(line, cmd, args, nargs);
-    if cmd.n == 0 { return false; }
-    argv.clear();
-    append_cstr(argv, str_get(cmd));
-    argv.append(str_get(args));
+    var nargs = 0;
+    if !command_words(line, argv, nargs) { return false; }
     finish_argv(argv);
     return true;
 }
@@ -298,10 +325,19 @@ fn normalize_template(s: u8[:], out: Str&) {
 }
 
 fn strip_inline_comment(s: u8[:]) -> u8[:] {
-    var quote = false;
-    for i in s.len {
-        if s[i] == '"' { quote = !quote; }
-        if !quote && s[i] == ';' { return trim(s[..i]); }
+    var quote: u8 = 0;
+    var i = 0;
+    while i < s.len {
+        let c = s[i];
+        if c == '\\' && quote != '\'' && i + 1 < s.len { i += 2; continue; }
+        if c == quote { quote = 0; }
+        else if quote == 0 {
+            if c == '"' || c == '\'' { quote = c; }
+            else if c == ';' || (c == '#' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t')) {
+                return trim(s[..i]);
+            }
+        }
+        i += 1;
     }
     return trim(s);
 }
@@ -324,6 +360,44 @@ fn tail_text(src: u8[:], nlines: i64, out: u8[>..]&) {
 }
 
 fn json_string(out: u8[>..]&, s: u8[:]) { json::format_string(out, s); }
+
+fn utf8_width(s: u8[:], i: i64) -> i64 {
+    let first = s[i];
+    if first < 128 { return 1; }
+    var width = 0;
+    if first >= 194 && first <= 223 { width = 2; }
+    else if first >= 224 && first <= 239 { width = 3; }
+    else if first >= 240 && first <= 244 { width = 4; }
+    if width == 0 || i + width > s.len { return 0; }
+    let second = s[i + 1];
+    if (first == 224 && second < 160) || (first == 237 && second >= 160) ||
+       (first == 240 && second < 144) || (first == 244 && second >= 144) { return 0; }
+    var j = 1;
+    while j < width {
+        if s[i + j] < 128 || s[i + j] > 191 { return 0; }
+        j += 1;
+    }
+    return width;
+}
+
+fn json_log_string(out: u8[>..]&, s: u8[:]) {
+    var safe: u8[>..] = [];
+    var i = 0;
+    var start = 0;
+    while i < s.len {
+        let width = utf8_width(s, i);
+        if width > 0 { i += width; continue; }
+        safe.append(s[start..i]);
+        safe.append("�");
+        i += 1;
+        start = i;
+    }
+    if start == 0 { json_string(out, s); }
+    else {
+        safe.append(s[start..]);
+        json_string(out, safe);
+    }
+}
 
 fn loopback_host(host: u8[:]) -> bool {
     return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
