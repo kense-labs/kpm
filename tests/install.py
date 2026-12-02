@@ -30,6 +30,13 @@ KPM_RELEASE = re.search(r"^kpm_version=(v[0-9.]+)$",
                         (REPO / "install.sh").read_text(), re.MULTILINE).group(1)
 BUNDLE = f"kpm-{KPM_RELEASE}-macos-arm64"
 BUNDLE_ORIGIN = f"/kense-labs/kpm/releases/download/{KPM_RELEASE}/{BUNDLE}.tar.gz"
+NOTICES = {
+    "LICENSE": "LICENSE",
+    "LICENSE-CORDIS": "vendor/cordis/LICENSE",
+    "LICENSE-KLANG": "vendor/klang/LICENSE",
+    "LICENSE-KLANG-APACHE": "vendor/klang/LICENSE-APACHE",
+    "NOTICE-KLANG": "vendor/klang/NOTICE",
+}
 COMPILER = """#!/bin/sh
 set -eu
 while [ "$1" != -o ]; do shift; done
@@ -169,6 +176,10 @@ class InstallTest(unittest.TestCase):
         (self.source / "install.sh").write_text(installer)
         (self.source / "kpm.k").touch()
         shutil.copytree(REPO / "src", self.source / "src")
+        for notice in NOTICES.values():
+            path = self.source / notice
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / notice, path)
         self.prefix = self.root / "install with space"
         bin_dir = self.prefix / "bin"
         bin_dir.mkdir(parents=True)
@@ -212,6 +223,8 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(command(self.binary).stdout, b"test-kpm resumed\n")
         for name in ("kpm-detach", "kpm-runas"):
             self.assertTrue(os.access(self.binary.resolve().with_name(name), os.X_OK))
+        for name, notice in NOTICES.items():
+            self.assertEqual(self.binary.resolve().with_name(name).read_bytes(), (REPO / notice).read_bytes())
         self.assertEqual(command(self.previous).stdout, b"previous kpm\n")
 
     def assert_rolled_back(self, actions, offsets, diagnostic):
@@ -263,7 +276,7 @@ class InstallTest(unittest.TestCase):
             path = package / exe
             path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{exe} from bundle'\n")
             path.chmod(0o755)
-        for name in ("LICENSE", "LICENSE-CORDIS"):
+        for name in NOTICES:
             (package / name).write_text(name + "\n")
         archive = self.root / f"{BUNDLE}.tar.gz"
         with tarfile.open(archive, "w:gz") as compressed:
@@ -281,7 +294,7 @@ class InstallTest(unittest.TestCase):
         for exe in ("kpm", "kpm-runas", "kpm-detach"):
             self.assertEqual(command(self.binary.resolve().with_name(exe)).stdout,
                              f"{exe} from bundle\n".encode())
-        for name in ("LICENSE", "LICENSE-CORDIS"):
+        for name in NOTICES:
             self.assertEqual(self.binary.resolve().with_name(name).read_text(), name + "\n")
         self.assertEqual(command(self.previous).stdout, b"previous kpm\n")
 
@@ -323,7 +336,7 @@ class InstallTest(unittest.TestCase):
     def prepare_source_fallback(self):
         git = shutil.which("git")
         command(git, "init", "-q", cwd=self.source)
-        command(git, "add", "kpm.k", "src/infrastructure/posix", cwd=self.source)
+        command(git, "add", "kpm.k", "src/infrastructure/posix", "LICENSE", "vendor", cwd=self.source)
         identity = ["-c", "user.name=KPM test", "-c", "user.email=kpm-test@example.invalid"]
         command(git, *identity, "-c", "commit.gpgSign=false",
                 "commit", "-qm", "release files", cwd=self.source)

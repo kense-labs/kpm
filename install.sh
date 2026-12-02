@@ -118,6 +118,9 @@ download_bundle() {
     bundle_dir="$download_dir/$bundle"
     cp -p "$bundle_dir/kpm" "$bundle_dir/kpm-runas" "$bundle_dir/kpm-detach" \
         "$bundle_dir/LICENSE" "$bundle_dir/LICENSE-CORDIS" "$build_dir/"
+    for notice in LICENSE-KLANG LICENSE-KLANG-APACHE NOTICE-KLANG; do
+        if [ -f "$bundle_dir/$notice" ]; then cp -p "$bundle_dir/$notice" "$build_dir/"; fi
+    done
 }
 
 download_source() {
@@ -160,6 +163,13 @@ build_from_source() {
     fi
     cc -O2 -o "$build_dir/kpm-runas" "$source_dir/src/infrastructure/posix/runas.c"
     cc -O2 -o "$build_dir/kpm-detach" "$source_dir/src/infrastructure/posix/detach.c"
+    cp "$source_dir/LICENSE" "$build_dir/LICENSE"
+    cp "$source_dir/vendor/cordis/LICENSE" "$build_dir/LICENSE-CORDIS"
+    if [ -d "$source_dir/vendor/klang" ]; then
+        cp "$source_dir/vendor/klang/LICENSE" "$build_dir/LICENSE-KLANG"
+        cp "$source_dir/vendor/klang/LICENSE-APACHE" "$build_dir/LICENSE-KLANG-APACHE"
+        cp "$source_dir/vendor/klang/NOTICE" "$build_dir/NOTICE-KLANG"
+    fi
 }
 
 cleanup() {
