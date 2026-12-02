@@ -4,6 +4,7 @@ import std;
 import os;
 import json;
 import net;
+import cordis_cli;
 import shared.text;
 import shared.json;
 import domain.catalog;
@@ -22,26 +23,11 @@ import infrastructure.posix.ffi;
 
 namespace kpm;
 
-var opt_root: u8[>..] = [];
 var opt_server: u8[>..] = [];
 var opt_token: u8[>..] = [];
 var opt_json: bool = false;
 var opt_async: bool = false;
-var cli_buf: u8[>..] = [];
-var cli_at: i64[>..] = [];
-var cli_n: i64[>..] = [];
 var edited_fields: bool[25] = [false; 25];
-
-fn load_cli_args() {
-    let all = args();
-    for i in all.len {
-        cli_at.push(cli_buf.len);
-        cli_n.push(all[i].len);
-        cli_buf.append(all[i]);
-    }
-}
-
-fn cli_arg(i: i64) -> u8[:] { return cli_buf[cli_at[i]..cli_at[i] + cli_n[i]]; }
 
 fn say_err(msg: u8[:]) {
     write_stderr("kpm: ");
@@ -50,36 +36,16 @@ fn say_err(msg: u8[:]) {
     flush_stderr();
 }
 
-fn usage() {
-    write_stderr(str("kpm ", VERSION, " — process manager\n"));
-    write_stderr("usage: kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND\n");
-    write_stderr("  daemon                         run the supervisor in the foreground\n");
-    write_stderr("  check                          load config and print the start order\n");
-    write_stderr("  doctor                         report config, token, and daemon health\n");
-    write_stderr("  list|ls                        list processes\n");
-    write_stderr("  add [flags] [--] COMMAND...    add a program\n");
-    write_stderr("  update NAME [flags] [--] [COMMAND...]\n");
-    write_stderr("  start|stop|restart TARGET      TARGET is a program, worker, @group, or all\n");
-    write_stderr("  remove|rm TARGET [--cascade]\n");
-    write_stderr("  logs TARGET [--tail N]\n");
-    write_stderr("  info [TARGET]\n");
-    write_stderr("  status                         daemon pid, port, and version\n");
-    write_stderr("  operation [ID]                 latest or named process operation\n");
-    write_stderr("  reload                         reload kpm.kcl while no child is live\n");
-    write_stderr("  shutdown\n");
-    write_stderr("  ota URL                        fetch one https URL into run/ota.fetch\n");
-    write_stderr("  import supervisor FILE [--dry-run] [--replace]\n");
-    write_stderr("  version\n");
-    flush_stderr();
-}
-
-fn apply_root() -> bool {
-    if opt_root.len > 0 { buf_set(root_dir, opt_root); }
+fn apply_root(root: u8[:], create: bool) -> bool {
+    if root.len > 0 { buf_set(root_dir, root); }
     else { default_root(root_dir); }
-    if !mkdir_p(root_dir) { say_err("cannot create the root directory"); return false; }
+    if !create && !file_exists(root_dir) && !is_dir(root_dir) { return true; }
+    if create && !mkdir_p(root_dir) { say_err("cannot create the root directory"); return false; }
+    if !is_dir(root_dir) { say_err("root is not a directory"); return false; }
     var absolute: u8[>..] = [];
     if !realpath(root_dir, absolute) { say_err("cannot resolve the root directory"); return false; }
     buf_set(root_dir, absolute);
+    if !create { return true; }
     var run: u8[>..] = [];
     path_join(run, root_dir, "run");
     if !mkdir_p(run) { say_err("cannot create the run directory"); return false; }
@@ -400,14 +366,6 @@ fn rpc_program(cmd: u8[:], target: u8[:], pi: i64, patch: bool = false) -> i64 {
     return rpc_body(body, false);
 }
 
-fn next_val(i: i64&, out: u8[>..]&) -> bool {
-    if i + 1 >= cli_n.len { say_err("missing a value for a flag"); return false; }
-    i += 1;
-    out.clear();
-    out.append(cli_arg(i));
-    return true;
-}
-
 fn basename(path: u8[:], out: u8[>..]&) {
     var i = path.len;
     while i > 0 && path[i - 1] != '/' { i -= 1; }
@@ -415,180 +373,125 @@ fn basename(path: u8[:], out: u8[>..]&) {
     out.append(path[i..]);
 }
 
-fn set_exitcodes(pi: i64, value: u8[:]) -> bool {
-    programs[pi].nexit = 0;
-    let parts = split(value, ',');
-    for part in parts {
+struct EditValues {
+    exitcodes: i64[8] = [0; 8],
+    nexit: i64 = 0,
+    autorestart: i64 = POLICY_UNEXPECTED,
+}
+
+fn read_exitcodes(value: u8[:], edit: EditValues&) -> bool {
+    edit.nexit = 0;
+    for part in split(value, ',') {
         let piece = trim(part);
         if piece.len == 0 { continue; }
         let v, ok = parse_i64(piece);
-        if !ok || programs[pi].nexit >= 8 { say_err("bad --exitcodes"); return false; }
-        programs[pi].exitcodes[programs[pi].nexit] = v;
-        programs[pi].nexit += 1;
+        if !ok || edit.nexit >= 8 { return false; }
+        edit.exitcodes[edit.nexit] = v;
+        edit.nexit += 1;
     }
-    if programs[pi].nexit < 1 { say_err("bad --exitcodes"); return false; }
+    return edit.nexit > 0;
+}
+
+fn validate_edit(inv: cordis_cli::Invocation&, edit: EditValues&) -> bool {
+    for entry in inv.values {
+        let option = CLI_FLAGS[entry.flag];
+        if option.command != CLI_ADD { continue; }
+        let flag = option.name;
+        let value = entry.text;
+        if flag == "env" && !valid_env_assignment(value) {
+            say_err("--env requires KEY=VALUE");
+            return false;
+        }
+        if flag == "exitcodes" && !read_exitcodes(value, edit) {
+            say_err("bad --exitcodes");
+            return false;
+        }
+        if flag == "autorestart" {
+            if same_word(value, "true") { edit.autorestart = POLICY_TRUE; }
+            else if same_word(value, "false") { edit.autorestart = POLICY_FALSE; }
+            else if same_word(value, "unexpected") { edit.autorestart = POLICY_UNEXPECTED; }
+            else { say_err("autorestart is unexpected, true, or false"); return false; }
+        }
+    }
     return true;
 }
 
-fn parse_program_flags(i0: i64, pi: i64, need_command: bool) -> bool {
-    var i = i0;
-    while i < cli_n.len {
-        let a = cli_arg(i);
-        if a == "--" { i += 1; break; }
-        if !starts_with(a, "--") { break; }
+fn apply_program_options(inv: cordis_cli::Invocation&, edit: EditValues&, pi: i64, command_at: i64) -> bool {
+    let prog: Program& = programs[pi];
+    for entry in inv.values {
+        let option = CLI_FLAGS[entry.flag];
+        if option.command != CLI_ADD { continue; }
+        let flag = option.name;
+        let value = entry.text;
         var key: u8[>..] = [];
-        if a == "--no-autostart" { key.append("autostart"); }
-        else if a == "--depends" { key.append("depends_on"); }
-        else {
-            for c in a[2..] { key.push(if c == '-' { '_' } else { c }); }
-        }
+        if flag == "no-autostart" { key.append("autostart"); }
+        else if flag == "depends" { key.append("depends_on"); }
+        else { for c in flag { key.push(if c == '-' { '_' } else { c }); } }
         let field = program_attribute(key);
         if field >= 0 { edited_fields[field] = true; }
-        if a == "--name" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].name, v);
-        } else if a == "--cwd" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].cwd, v);
-        } else if a == "--env" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            if !valid_env_assignment(v) { say_err("--env requires KEY=VALUE"); return false; }
-            str_append_cstr(programs[pi].env_nul, v);
-        } else if a == "--autostart" { programs[pi].autostart = true; }
-        else if a == "--no-autostart" { programs[pi].autostart = false; }
-        else if a == "--autorestart" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            if same_word(v, "true") { programs[pi].autorestart = POLICY_TRUE; }
-            else if same_word(v, "false") { programs[pi].autorestart = POLICY_FALSE; }
-            else if same_word(v, "unexpected") { programs[pi].autorestart = POLICY_UNEXPECTED; }
-            else { say_err("autorestart is unexpected, true, or false"); return false; }
-        } else if a == "--exitcodes" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            if !set_exitcodes(pi, v) { return false; }
-        } else if a == "--startsecs" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --startsecs"); return false; }
-            programs[pi].startsecs = n;
-        } else if a == "--stopsecs" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --stopsecs"); return false; }
-            programs[pi].stopsecs = n;
-        } else if a == "--numprocs" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --numprocs"); return false; }
-            programs[pi].numprocs = n;
-        } else if a == "--process-name" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            normalize_template(v, programs[pi].process_name);
-        } else if a == "--group" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].group, v);
-        } else if a == "--depends" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_append_cstr(programs[pi].deps_nul, v);
-            programs[pi].ndeps += 1;
-        } else if a == "--pre-start" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].pre_start, v);
-        } else if a == "--post-start" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].post_start, v);
-        } else if a == "--post-stop" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].post_stop, v);
-        } else if a == "--every-secs" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --every-secs"); return false; }
-            programs[pi].every_secs = n;
-        } else if a == "--health-cmd" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].health_cmd, v);
-        } else if a == "--health-every" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --health-every"); return false; }
-            programs[pi].health_every = n;
-        } else if a == "--backoff-ms" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --backoff-ms"); return false; }
-            programs[pi].backoff_ms = n;
-        } else if a == "--retry-limit" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --retry-limit"); return false; }
-            programs[pi].retry_limit = n;
-        } else if a == "--priority" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            let n, ok = parse_i64(v);
-            if !ok { say_err("bad --priority"); return false; }
-            programs[pi].priority = n;
-        } else if a == "--user" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].user_name, v);
-        } else if a == "--cron" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return false; }
-            str_set(programs[pi].cron, v);
-        } else { say_err(str("unknown flag ", a)); return false; }
-        i += 1;
+        let number = if option.kind == cordis_cli::INTEGER {
+            let parsed, _ = cordis_cli::signed_integer(value);
+            parsed
+        } else { 0 };
+        if flag == "name" { str_set(prog.name, value); }
+        else if flag == "cwd" { str_set(prog.cwd, value); }
+        else if flag == "env" { str_append_cstr(prog.env_nul, value); }
+        else if flag == "autostart" { prog.autostart = value == "true"; }
+        else if flag == "no-autostart" { prog.autostart = value == "false"; }
+        else if flag == "autorestart" { prog.autorestart = edit.autorestart; }
+        else if flag == "exitcodes" {
+            prog.nexit = edit.nexit;
+            for i in edit.nexit { prog.exitcodes[i] = edit.exitcodes[i]; }
+        }
+        else if flag == "startsecs" { prog.startsecs = number; }
+        else if flag == "stopsecs" { prog.stopsecs = number; }
+        else if flag == "numprocs" { prog.numprocs = number; }
+        else if flag == "process-name" { normalize_template(value, prog.process_name); }
+        else if flag == "group" { str_set(prog.group, value); }
+        else if flag == "depends" {
+            str_append_cstr(prog.deps_nul, value);
+            prog.ndeps += 1;
+        }
+        else if flag == "pre-start" { str_set(prog.pre_start, value); }
+        else if flag == "post-start" { str_set(prog.post_start, value); }
+        else if flag == "post-stop" { str_set(prog.post_stop, value); }
+        else if flag == "every-secs" { prog.every_secs = number; }
+        else if flag == "health-cmd" { str_set(prog.health_cmd, value); }
+        else if flag == "health-every" { prog.health_every = number; }
+        else if flag == "backoff-ms" { prog.backoff_ms = number; }
+        else if flag == "retry-limit" { prog.retry_limit = number; }
+        else if flag == "priority" { prog.priority = number; }
+        else if flag == "user" { str_set(prog.user_name, value); }
+        else if flag == "cron" { str_set(prog.cron, value); }
     }
-    if i < cli_n.len {
+    if command_at < inv.positionals.len {
         edited_fields[program_attribute("command")] = true;
         edited_fields[program_attribute("args")] = true;
-        str_set(programs[pi].command, cli_arg(i));
-        i += 1;
-        str_clear(programs[pi].args_nul);
-        programs[pi].nargs = 0;
-        while i < cli_n.len {
-            str_append_cstr(programs[pi].args_nul, cli_arg(i));
-            programs[pi].nargs += 1;
-            i += 1;
+        str_set(prog.command, inv.positionals[command_at]);
+        str_clear(prog.args_nul);
+        prog.nargs = 0;
+        for arg in inv.positionals[(command_at + 1)..] {
+            str_append_cstr(prog.args_nul, arg);
+            prog.nargs += 1;
         }
     }
-    if need_command && programs[pi].command.n == 0 { say_err("missing the command"); return false; }
-    if programs[pi].name.n == 0 && programs[pi].command.n > 0 {
+    if prog.name.n == 0 && prog.command.n > 0 {
         var base: u8[>..] = [];
-        basename(str_get(programs[pi].command), base);
-        str_set(programs[pi].name, base);
+        basename(str_get(prog.command), base);
+        str_set(prog.name, base);
     }
-    if !valid_name(str_get(programs[pi].name)) { say_err("program name is missing or invalid"); return false; }
+    if !valid_name(str_get(prog.name)) { say_err("program name is missing or invalid"); return false; }
     return true;
 }
 
-fn cmd_add(i0: i64) -> i64 {
+fn cmd_add(inv: cordis_cli::Invocation&, edit: EditValues&) -> i64 {
     let lock = begin_edit();
     if lock == -1 { return 1; }
     defer kpm_close_fd(lock);
     if lock >= 0 && !ensure_config(true) { return 1; }
     programs.push(blank_program());
     let pi = programs.len - 1;
-    if !parse_program_flags(i0, pi, true) {
+    if !apply_program_options(inv, edit, pi, 0) {
         programs[pi].removed = true;
         compact_config();
         return 2;
@@ -608,10 +511,8 @@ fn cmd_add(i0: i64) -> i64 {
     return 0;
 }
 
-fn cmd_update(i0: i64) -> i64 {
-    if i0 >= cli_n.len { say_err("missing the program name"); return 2; }
-    var name: u8[>..] = [];
-    name.append(cli_arg(i0));
+fn cmd_update(inv: cordis_cli::Invocation&, edit: EditValues&) -> i64 {
+    let name = inv.positionals[0];
     let lock = begin_edit();
     if lock == -1 { return 1; }
     defer kpm_close_fd(lock);
@@ -622,7 +523,7 @@ fn cmd_update(i0: i64) -> i64 {
     let pi = programs.len - 1;
     if dest >= 0 { copy_program(programs[pi], programs[dest]); }
     str_set(programs[pi].name, name);
-    if !parse_program_flags(i0 + 1, pi, false) {
+    if !apply_program_options(inv, edit, pi, 1) {
         programs[pi].removed = true;
         compact_config();
         return 2;
@@ -641,24 +542,7 @@ fn cmd_update(i0: i64) -> i64 {
     return 0;
 }
 
-fn take_target(i0: i64, target: u8[>..]&) -> bool {
-    if i0 >= cli_n.len { say_err("missing a target"); return false; }
-    target.clear();
-    target.append(cli_arg(i0));
-    return true;
-}
-
-fn cmd_remove(i0: i64) -> i64 {
-    var target: u8[>..] = [];
-    if !take_target(i0, target) { return 2; }
-    var cascade = false;
-    if i0 + 1 < cli_n.len {
-        if i0 + 2 != cli_n.len || cli_arg(i0 + 1) != "--cascade" {
-            say_err("usage: kpm remove TARGET [--cascade]");
-            return 2;
-        }
-        cascade = true;
-    }
+fn cmd_remove(target: u8[:], cascade: bool) -> i64 {
     let lock = begin_edit();
     if lock == -1 { return 1; }
     defer kpm_close_fd(lock);
@@ -718,26 +602,7 @@ fn cmd_doctor() -> i64 {
     return 0;
 }
 
-fn cmd_import(i0: i64) -> i64 {
-    var i = i0;
-    if i >= cli_n.len || cli_arg(i) != "supervisor" {
-        say_err("usage: kpm import supervisor FILE [--dry-run] [--replace]");
-        return 2;
-    }
-    i += 1;
-    var file: u8[>..] = [];
-    var dry = false;
-    var replace = false;
-    while i < cli_n.len {
-        let a = cli_arg(i);
-        if a == "--dry-run" { dry = true; }
-        else if a == "--replace" { replace = true; }
-        else if starts_with(a, "--") { say_err(str("unknown flag ", a)); return 2; }
-        else if file.len > 0 { say_err("one supervisor file"); return 2; }
-        else { file.append(a); }
-        i += 1;
-    }
-    if file.len == 0 { say_err("missing the supervisor file"); return 2; }
+fn cmd_import(file: u8[:], dry: bool, replace: bool) -> i64 {
     var src: u8[>..] = [];
     if stat_size(file, true) > MAX_CONTROL_LINE || !read_file(file, src) {
         say_err("cannot read the supervisor file or it is too large");
@@ -784,77 +649,136 @@ fn cmd_import(i0: i64) -> i64 {
     return 0;
 }
 
-fn cmd_ota(i0: i64) -> i64 {
-    var url: u8[>..] = [];
-    if !take_target(i0, url) { return 2; }
+fn cmd_ota(url: u8[:]) -> i64 {
     if try_probe() { return rpc_simple("ota", url, 0, false); }
     if !ota_allowed(url) { say_err("rejected url"); return 1; }
     if !ensure_daemon() { return 1; }
     return rpc_simple("ota", url, 0, false);
 }
 
-fn valid_command_arity(command: u8[:], at: i64) -> bool {
-    let count = cli_n.len - at;
-    if command == "daemon" || command == "check" || command == "doctor" ||
-       command == "reload" || command == "status" || command == "shutdown" || command == "version" {
-        if count == 0 { return true; }
-        say_err(str(command, " does not take arguments"));
-        return false;
-    }
-    if command == "start" || command == "stop" || command == "restart" || command == "ota" {
-        if count == 1 { return true; }
-        say_err(str(command, " requires exactly one argument"));
-        return false;
-    }
-    if (command == "info" || command == "operation") && count > 1 {
-        say_err(str(command, " accepts at most one argument"));
-        return false;
-    }
-    return true;
+
+// Command indices follow the order of the schema below.
+let CLI_DAEMON: i64 = 1;
+let CLI_CHECK: i64 = 2;
+let CLI_DOCTOR: i64 = 3;
+let CLI_LIST: i64 = 4;
+let CLI_ADD: i64 = 5;
+let CLI_UPDATE: i64 = 6;
+let CLI_START: i64 = 7;
+let CLI_STOP: i64 = 8;
+let CLI_RESTART: i64 = 9;
+let CLI_REMOVE: i64 = 10;
+let CLI_LOGS: i64 = 11;
+let CLI_INFO: i64 = 12;
+let CLI_STATUS: i64 = 13;
+let CLI_OPERATION: i64 = 14;
+let CLI_RELOAD: i64 = 15;
+let CLI_SHUTDOWN: i64 = 16;
+let CLI_OTA: i64 = 17;
+let CLI_IMPORT: i64 = 18;
+let CLI_SUPERVISOR: i64 = 19;
+let CLI_VERSION: i64 = 20;
+let ROOT_OPTION: i64 = 0;
+let SERVER_OPTION: i64 = 1;
+let TOKEN_OPTION: i64 = 2;
+let JSON_OPTION: i64 = 3;
+let ASYNC_OPTION: i64 = 4;
+let CASCADE_OPTION: i64 = 5;
+let TAIL_OPTION: i64 = 6;
+let DRY_RUN_OPTION: i64 = 7;
+let REPLACE_OPTION: i64 = 8;
+
+let CLI_FLAGS = [
+    cordis_cli::Flag { name: "root", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "DIR",
+                      summary: "Instance root (KPM_ROOT or ~/.kpm by default)", inherit: true, repeatable: true },
+    cordis_cli::Flag { name: "server", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "HOST:PORT",
+                      summary: "Connect to a remote daemon", inherit: true, repeatable: true },
+    cordis_cli::Flag { name: "token", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "TOKEN",
+                      summary: "Daemon authorization token", inherit: true, repeatable: true },
+    cordis_cli::Flag { name: "json", summary: "Print daemon replies as JSON", inherit: true, repeatable: true },
+    cordis_cli::Flag { name: "async", summary: "Return a process operation ID immediately",
+                      inherit: true, repeatable: true },
+    cordis_cli::Flag { name: "cascade", command: CLI_REMOVE, summary: "Also remove dependent programs" },
+    cordis_cli::Flag { name: "tail", command: CLI_LOGS, kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Number of log lines", default_value: "100", has_default: true, repeatable: true },
+    cordis_cli::Flag { name: "dry-run", command: CLI_SUPERVISOR, summary: "Render the config without saving it",
+                      repeatable: true },
+    cordis_cli::Flag { name: "replace", command: CLI_SUPERVISOR, summary: "Replace existing program definitions",
+                      repeatable: true },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "name", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "NAME",
+                      summary: "Program name" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "cwd", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "DIR",
+                      summary: "Working directory" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "env", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "KEY=VALUE",
+                      summary: "Add an environment variable" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "autostart", summary: "Start when the daemon starts" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "no-autostart", summary: "Wait for an explicit start" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "autorestart", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "POLICY",
+                      summary: "Restart policy (unexpected, true, false)" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "exitcodes", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "CSV",
+                      summary: "Expected exit codes" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "startsecs", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Seconds to confirm a start" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "stopsecs", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Seconds before forcing a stop" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "numprocs", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Number of workers" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "process-name", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "TEMPLATE",
+                      summary: "Worker name template" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "group", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "GROUP",
+                      summary: "Program group" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "depends", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "NAME",
+                      summary: "Add a dependency" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "pre-start", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "COMMAND",
+                      summary: "Run before startup" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "post-start", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "COMMAND",
+                      summary: "Run after startup" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "post-stop", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "COMMAND",
+                      summary: "Run after shutdown" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "every-secs", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Scheduled interval in seconds" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "health-cmd", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "COMMAND",
+                      summary: "Health-check command" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "health-every", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Health-check interval in seconds" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "backoff-ms", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Restart backoff in milliseconds" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "retry-limit", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Restart retry limit" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "priority", kind: cordis_cli::INTEGER, value_name: "N",
+                      summary: "Start order priority" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "user", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "USER",
+                      summary: "Launch as this user" },
+    cordis_cli::Flag { command: CLI_ADD, repeatable: true, name: "cron", kind: cordis_cli::TEXT, allow_dash_value: true, value_name: "EXPR",
+                      summary: "Cron schedule" },
+];
+
+root struct CliOptions {
+    root: u8[>..] = [],
+    tail: i64 = 100,
+    cascade: bool = false,
+    dry: bool = false,
+    replace: bool = false,
 }
 
-fn main_cli() -> i64 {
-    load_cli_args();
-    if cli_n.len < 2 { usage(); return 2; }
-    var i: i64 = 1;
-    while i < cli_n.len {
-        let a = cli_arg(i);
-        if a == "--root" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return 2; }
-            buf_set(opt_root, v);
-        } else if a == "--server" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return 2; }
-            buf_set(opt_server, v);
-        } else if a == "--token" {
-            var v: u8[>..] = [];
-            if !next_val(i, v) { return 2; }
-            buf_set(opt_token, v);
-        } else if a == "--json" { opt_json = true; }
-        else if a == "--async" { opt_async = true; }
-        else if a == "--help" || a == "-h" { usage(); return 0; }
-        else if a == "--version" {
-            write_stdout(str("kpm ", VERSION, "\n"));
-            flush_stdout();
-            return 0;
-        } else if starts_with(a, "--") { say_err(str("unknown flag ", a)); return 2; }
-        else { break; }
-        i += 1;
-    }
-    if i >= cli_n.len { usage(); return 2; }
-    var command: u8[>..] = [];
-    command.append(cli_arg(i));
-    i += 1;
-    if !valid_command_arity(command, i) { return 2; }
-    if command[..] == "version" {
+fn dispatch_cli(inv: cordis_cli::Invocation&, opts: CliOptions&) -> i64 {
+    let command = inv.command;
+    if command == CLI_VERSION {
         write_stdout(str("kpm ", VERSION, "\n"));
         flush_stdout();
         return 0;
     }
-    if command[..] == "help" { usage(); return 0; }
-    if !apply_root() { return 1; }
-    if command[..] == "daemon" { 
+    if opt_server.len > 0 {
+        var host: u8[>..] = [];
+        var port: i64 = 0;
+        if !parse_server(host, port) { return cordis_cli::USAGE_ERROR; }
+    }
+    var edit = EditValues {};
+    if (inv.command == CLI_ADD || inv.command == CLI_UPDATE) && !validate_edit(inv, edit) {
+        return cordis_cli::USAGE_ERROR;
+    }
+    if !apply_root(opts.root, !opts.dry) { return 1; }
+    if command == CLI_DAEMON {
         let lock = lock_root();
         if lock == -2 { say_err("daemon is already running or root is being edited"); return 1; }
         if lock < 0 { say_err("cannot lock the root"); return 1; }
@@ -862,58 +786,19 @@ fn main_cli() -> i64 {
         if !ensure_config(true) { return 1; }
         return serve();
     }
-    if command[..] == "check" { return cmd_check(); }
-    if command[..] == "doctor" { return cmd_doctor(); }
-    if command[..] == "list" || command[..] == "ls" {
-        while i < cli_n.len {
-            if cli_arg(i) == "--json" { opt_json = true; }
-            else { say_err(str("unknown flag ", cli_arg(i))); return 2; }
-            i += 1;
-        }
-        return rpc_live("list", "", 0, true);
-    }
-    if command[..] == "add" { return cmd_add(i); }
-    if command[..] == "update" { return cmd_update(i); }
-    if command[..] == "start" {
-        var target: u8[>..] = [];
-        if !take_target(i, target) { return 2; }
-        return rpc_live("start", target, 0, false);
-    }
-    if command[..] == "stop" {
-        var target: u8[>..] = [];
-        if !take_target(i, target) { return 2; }
-        return rpc_live("stop", target, 0, false);
-    }
-    if command[..] == "restart" {
-        var target: u8[>..] = [];
-        if !take_target(i, target) { return 2; }
-        return rpc_live("restart", target, 0, false);
-    }
-    if command[..] == "remove" || command[..] == "rm" { return cmd_remove(i); }
-    if command[..] == "logs" {
-        var target: u8[>..] = [];
-        if !take_target(i, target) { return 2; }
-        i += 1;
-        var tail: i64 = 100;
-        while i < cli_n.len {
-            if cli_arg(i) == "--tail" {
-                var v: u8[>..] = [];
-                if !next_val(i, v) { return 2; }
-                let n, ok = parse_i64(v);
-                if !ok { say_err("bad --tail"); return 2; }
-                tail = n;
-            } else if cli_arg(i) == "--json" { opt_json = true; }
-            else { say_err(str("unknown flag ", cli_arg(i))); return 2; }
-            i += 1;
-        }
-        return rpc_live("logs", target, tail, false);
-    }
-    if command[..] == "info" {
-        var target: u8[>..] = [];
-        if i < cli_n.len { target.append(cli_arg(i)); }
-        return rpc_live("info", target, 0, true);
-    }
-    if command[..] == "reload" {
+    let arg = if inv.positionals.len > 0 { inv.positionals[0] } else { "" };
+    if command == CLI_CHECK { return cmd_check(); }
+    if command == CLI_DOCTOR { return cmd_doctor(); }
+    if command == CLI_LIST { return rpc_live("list", "", 0, true); }
+    if command == CLI_ADD { return cmd_add(inv, edit); }
+    if command == CLI_UPDATE { return cmd_update(inv, edit); }
+    if command == CLI_START { return rpc_live("start", arg, 0, false); }
+    if command == CLI_STOP { return rpc_live("stop", arg, 0, false); }
+    if command == CLI_RESTART { return rpc_live("restart", arg, 0, false); }
+    if command == CLI_REMOVE { return cmd_remove(arg, opts.cascade); }
+    if command == CLI_LOGS { return rpc_live("logs", arg, opts.tail, false); }
+    if command == CLI_INFO { return rpc_live("info", arg, 0, true); }
+    if command == CLI_RELOAD {
         if !try_probe() {
             if opt_server.len == 0 && !ensure_config() { return 1; }
             write_stdout("daemon is not running; the config loads on the next start\n");
@@ -922,15 +807,69 @@ fn main_cli() -> i64 {
         }
         return rpc_simple("reload", "", 0, false);
     }
-    if command[..] == "status" { return rpc_live("status", "", 0, false); }
-    if command[..] == "operation" {
-        var id: u8[>..] = [];
-        if i < cli_n.len { id.append(cli_arg(i)); }
-        return rpc_simple("operation", id, 0, false);
+    if command == CLI_STATUS { return rpc_live("status", "", 0, false); }
+    if command == CLI_OPERATION { return rpc_simple("operation", arg, 0, false); }
+    if command == CLI_SHUTDOWN { return rpc_simple("shutdown", "", 0, false); }
+    if command == CLI_OTA { return cmd_ota(arg); }
+    if command == CLI_SUPERVISOR { return cmd_import(arg, opts.dry, opts.replace); }
+    say_err("command handler is unavailable");
+    return 1;
+}
+
+fn main_cli() -> i64 {
+    let commands = [
+        cordis_cli::Command { name: "kpm", summary: "Supervise and manage processes.", require_subcommand: true },
+        cordis_cli::Command { name: "daemon", summary: "Run the supervisor in the foreground." },
+        cordis_cli::Command { name: "check", summary: "Load the config and print the start order." },
+        cordis_cli::Command { name: "doctor", summary: "Report config, token, and daemon health." },
+        cordis_cli::Command { name: "list", alias: "ls", summary: "List supervised processes." },
+        cordis_cli::Command { name: "add", summary: "Add a program.", arguments: "<COMMAND> [ARG...]",
+                              min_args: 1, max_args: -1, passthrough: true },
+        cordis_cli::Command { name: "update", summary: "Edit a program.", arguments: "<NAME> [COMMAND [ARG...]]",
+                              min_args: 1, max_args: -1, passthrough: true, passthrough_after: 2, option_scope: CLI_ADD },
+        cordis_cli::Command { name: "start", summary: "Start a program, worker, @group, or all.",
+                              arguments: "<TARGET>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "stop", summary: "Stop a program, worker, @group, or all.",
+                              arguments: "<TARGET>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "restart", summary: "Restart a program, worker, @group, or all.",
+                              arguments: "<TARGET>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "remove", alias: "rm", summary: "Remove a program or group.",
+                              arguments: "<TARGET>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "logs", summary: "Read logs for a target.",
+                              arguments: "<TARGET>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "info", summary: "Show worker details.", arguments: "[TARGET]", max_args: 1 },
+        cordis_cli::Command { name: "status", summary: "Report daemon health and version." },
+        cordis_cli::Command { name: "operation", summary: "Show the latest or a named operation.",
+                              arguments: "[ID]", max_args: 1 },
+        cordis_cli::Command { name: "reload", summary: "Reload kpm.kcl while no worker is live." },
+        cordis_cli::Command { name: "shutdown", summary: "Stop the workers and shut down the daemon." },
+        cordis_cli::Command { name: "ota", summary: "Fetch an HTTPS URL into run/ota.fetch.",
+                              arguments: "<URL>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "import", summary: "Import process configuration.", require_subcommand: true },
+        cordis_cli::Command { name: "supervisor", parent: CLI_IMPORT, summary: "Import a Supervisor configuration.",
+                              arguments: "<FILE>", min_args: 1, max_args: 1 },
+        cordis_cli::Command { name: "version", summary: "Print the CLI version." },
+    ];
+    var app = cordis_cli::App { commands: commands[..], flags: CLI_FLAGS[..], version: VERSION, allow_dash_positionals: true };
+    let argv = args();
+    var inv = cordis_cli::Invocation {};
+    if !cordis_cli::parse(app, argv[1..], inv) { return cordis_cli::report(app, inv); }
+    if inv.action != cordis_cli::EXECUTE { return cordis_cli::render_action(app, inv); }
+    if app.commands[inv.command].min_args > 0 && inv.positionals[0].len == 0 {
+        say_err("the first positional argument cannot be empty");
+        return cordis_cli::USAGE_ERROR;
     }
-    if command[..] == "shutdown" { return rpc_simple("shutdown", "", 0, false); }
-    if command[..] == "import" { return cmd_import(i); }
-    if command[..] == "ota" { return cmd_ota(i); }
-    say_err(str("unknown command ", command));
-    return 2;
+    buf_set(opt_server, cordis_cli::get(app, inv, SERVER_OPTION));
+    buf_set(opt_token, cordis_cli::get(app, inv, TOKEN_OPTION));
+    opt_json = cordis_cli::get_bool(app, inv, JSON_OPTION);
+    opt_async = cordis_cli::get_bool(app, inv, ASYNC_OPTION);
+    let tail, _ = cordis_cli::get_int(app, inv, TAIL_OPTION);
+    var opts = CliOptions {
+        tail: tail,
+        cascade: cordis_cli::get_bool(app, inv, CASCADE_OPTION),
+        dry: cordis_cli::get_bool(app, inv, DRY_RUN_OPTION),
+        replace: cordis_cli::get_bool(app, inv, REPLACE_OPTION),
+    };
+    opts.root.append(cordis_cli::get(app, inv, ROOT_OPTION));
+    return dispatch_cli(inv, opts);
 }

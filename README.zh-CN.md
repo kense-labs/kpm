@@ -54,16 +54,16 @@ kpm shutdown
 kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND
 ```
 
-全局选项放在子命令前。用 `add` 或 `update` 传入子进程的可执行文件和参数时，把它们放在 `--` 后。
+全局选项可放在子命令前，或放在子进程的可执行文件前。`add` 和 `update` 可用 `--` 标记子进程命令的起点。读到子进程的可执行文件后，剩余参数原样传给子进程。
 
 | 全局选项 | 用途 |
 | --- | --- |
 | `--root DIR` | 指定实例目录。缺省时依次使用 `KPM_ROOT`、`$HOME/.kpm`，没有 `HOME` 时使用 `./.kpm`。 |
 | `--server HOST:PORT` | 连接已有的控制端点，例如 `127.0.0.1:10086` 或 `[::1]:10086`。指定端点后会跳过本地 daemon 启动。 |
 | `--token TOKEN` | daemon 配置了 token 时，用于验证控制请求。 |
-| `--json` | 以 JSON 输出 daemon 响应。`check` 等本地命令仍输出文本。`list` 和 `logs` 也接受放在子命令后的 `--json`。 |
+| `--json` | 以 JSON 输出 daemon 响应。`check` 等本地命令仍输出文本。用法错误写入标准错误。 |
 | `--async` | 让 `start`、`stop`、`restart`、`remove` 或 `ota` 先返回操作 ID，用 `operation ID` 查询结果。 |
-| `-h`、`--help` | 显示命令摘要。也可以运行 `kpm help`。 |
+| `-h`、`--help` | 显示所选命令的用法。用 `kpm help import supervisor` 查看嵌套命令的帮助。 |
 | `--version` | 显示 CLI 版本，也可以运行 `kpm version`。 |
 
 ### 子命令
@@ -86,9 +86,10 @@ kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND
 | `operation [ID]` | 查询指定操作或最近一次操作。状态为 `pending`、`succeeded` 或 `failed`。daemon 保留最近 32 个已完成结果。 |
 | `reload` | 在空闲时重新读取 `kpm.kcl`。仍有子进程或启动前钩子在运行时可能返回 `busy`。变更监听地址或端口需要重启 daemon。 |
 | `shutdown` | 按依赖逆序停止实例和 daemon，默认全局截止时间为 10 秒。 |
-| `import supervisor FILE [--dry-run] [--replace]` | 导入受支持的 Supervisor 配置。`--dry-run` 输出转换的 KCL，`--replace` 更新同名程序。 |
+| `import supervisor FILE [--dry-run] [--replace]` | 导入受支持的 Supervisor 配置。`--dry-run` 输出预计生成的 KCL，保持实例目录原状。`--replace` 更新同名程序。 |
 | `ota URL` | 下载 HTTPS 文件到 `ROOT/run/ota.fetch`，限制 20 秒和 64 MiB。下载后可另行安装。 |
-| `version`、`help` | 显示版本或命令摘要。 |
+| `version`、`help [COMMAND ...]` | 显示版本或命令帮助。 |
+| `completion bash\|zsh\|fish` | 输出对应 shell 的补全脚本。 |
 
 `start`、`stop`、`restart`、`logs` 和 `info` 支持程序名、实例名、`@组名` 和 `all`。建议用引号包裹组目标，例如 `'@edge'`。未指定 `--server` 时，`list`、`info`、`logs`、`status`、`start`、`stop`、`restart` 和符合条件的 `ota` 会在需要时启动本地 daemon。编辑配置时优先交给在线 daemon，离线时使用相同的实例锁更新文件。
 
