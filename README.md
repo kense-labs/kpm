@@ -21,7 +21,7 @@ Run this block from any directory. It downloads the installer before executing i
 )
 ```
 
-The standalone installer uses the pinned v0.2.1 binary bundle on **macOS arm64** (macOS 13+), **Linux arm64** (glibc 2.38+) and **Linux x86_64** (glibc 2.34+). The binary install requires `curl`, `tar` and `shasum` or `sha256sum`. On Windows, run the installer inside a glibc-based Linux distribution under WSL 2. [Release bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+The standalone installer uses the pinned v0.2.2 binary bundle on **macOS arm64** (macOS 13+), **Linux arm64** (glibc 2.34+) and **Linux x86_64** (glibc 2.34+). The binary install requires `curl`, `tar` and `shasum` or `sha256sum`. On Windows, run the installer inside a glibc-based Linux distribution under WSL 2. [Release bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -31,6 +31,8 @@ kpm version
 The default prefix is `~/.local`. To change it, append `--prefix DIR` to the final `sh` command. The installer resumes interrupted archive downloads when the server supports byte ranges, verifies SHA-256, and switches `PREFIX/bin/kpm` only after kpm and both helpers are ready. It keeps previous bundles under `PREFIX/libexec/kpm`.
 
 Intel macOS and standalone installs with `KPM_K` build from the pinned source release and need Git and a C compiler. A checkout builds its own source. Builds use the pinned K v0.2.2 compiler download unless you supply a compatible local compiler with `KPM_K`.
+
+The bundles use kqueue on macOS and epoll with pidfd on Linux when available to the daemon. `kpm --json status` reports the active backend in `process_events`, the log queue allocation high-water mark in `log_queue_high_water_bytes`, and the total rejected log payload bytes in `log_queue_rejected_bytes`. Source builds with the stock K compiler use periodic process polling. To force that mode in a bundled build, set `KPM_PROCESS_POLL=1` before launching the daemon. The runtime patch archive includes the pinned K commit, license notices and build instructions. [K process events source](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
 ```sh
 # Build a checkout with an existing K compiler.
@@ -122,57 +124,67 @@ The worker prints `daily summary` with the space preserved.
 
 ### Installer download
 
-The standalone installer downloads a kpm release bundle and skips compilation on the three platforms below. The table compares compressed archive sizes in bytes. Script and checkout traffic are excluded. [K v0.2.2 compiler archives](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.1 bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.1)
+The standalone installer downloads a kpm release bundle and skips compilation on the three platforms below. The table compares compressed archive sizes in bytes. Script and checkout traffic are excluded. [K v0.2.2 compiler archives](https://github.com/kense-labs/klang/releases/tag/v0.2.2) · [kpm v0.2.2 bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
 
-| Platform | Source install compiler archive | Standalone kpm bundle | Archive bytes saved |
+| Platform | Source install compiler archive | kpm v0.2.2 bundle | Archive bytes saved |
 | --- | ---: | ---: | ---: |
-| macOS arm64 | 10,673,006 | 273,438 | 97.4% |
-| Linux arm64 | 18,585,016 | 264,191 | 98.6% |
-| Linux x86_64 | 15,656,368 | 257,052 | 98.4% |
+| macOS arm64 | 10,673,006 | 293,412 | 97.3% |
+| Linux arm64 | 18,585,016 | 280,413 | 98.5% |
+| Linux x86_64 | 15,656,368 | 277,643 | 98.2% |
 
-### Daemon under load
+### Startup and supervision
 
-Both release binaries ran three 30-second trials on the same Apple M6 (macOS arm64). Each trial ran 100 workers, including 10 log writers, with 20 concurrent clients polling status over loopback. The P95 column is the median of the three per-trial percentiles.
+All timings below come from the same Apple M6 running macOS 27.2.1. The baseline is the previous `main` commit `1ae5ff0`, built with K v0.2.2. The candidate is the exact macOS arm64 binary shipped in kpm v0.2.2. The host had ordinary background activity. Each startup median is from five fresh daemon runs per build, alternating the two builds.
 
-| Release | Status P95 median | Status P95 range | Supervision loop P99 |
-| --- | ---: | ---: | ---: |
-| v0.2.0 | 13.13 ms | 13.03–13.14 ms | 20 ms |
-| v0.2.1 | 13.08 ms | 10.43–13.18 ms | 20 ms |
+| 100-worker layout | Previous `main` | v0.2.2 |
+| --- | ---: | ---: |
+| 100 independent programs | 1,129.06 ms | 213.43 ms |
+| 4 programs with 25 replicas each | 237.63 ms | 228.96 ms |
+| 100-program dependency chain | 2,134.96 ms | 1,346.23 ms |
+| 1 prerequisite with 99 dependents | 2,132.55 ms | 1,256.91 ms |
 
-The measured ranges overlap. In all six trials, file descriptors returned to 206, sampled daemon RSS varied by 0 KiB, and log disk errors were zero. Run the same workload from the checkout with the unpacked release binary and its helpers.
+The dependency cases give the root a one-second `startsecs` delay. The two builds' sample ranges overlap for the 4-program layout. Separate traces put configuration, worker setup and planning within the first 6 ms for both builds. For 100 independent programs, the median interval between consecutive spawns fell from 11.23 ms to 1.43 ms. Autostart can have up to 24 launch or pre-start confirmations pending. A dependent still waits for all instances of each prerequisite to be ready. Manual `start` and `restart` keep their fail-fast behavior.
 
-```sh
-python3 tests/load.py /path/to/unpacked/kpm --seconds 30
-```
+At each scale, the daemon spent 8 seconds idle and then received 200 scheduled full-roster requests per second for 8 seconds. CPU is a percentage of one core. P95 includes decoding and validating completed replies.
+
+| Workers | Idle CPU, previous → v0.2.2 | Decoded roster P95 | Completed requests out of 1,600 |
+| ---: | ---: | ---: | ---: |
+| 100 | 7.62% → 0.25% | 2.65 → 1.14 ms | 1,600 → 1,600 |
+| 400 | 16.23% → 1.00% | 5.39 → 3.61 ms | 1,600 → 1,600 |
+| 1,000 | 64.46% → 2.62% | 124.60 → 5.51 ms | 1,580 → 1,600 |
+
+At 1,000 workers, scheduled-to-response P99 went from 1,101.72 ms to 15.04 ms. macOS used one extra queue descriptor. Linux additionally holds a pidfd for each tracked process while events are enabled. Scheduling and deadlines still use a periodic maintenance tick.
+
+### Logging under pressure
+
+Over four six-second trials per build, ten writers offered 0.1, 2 and 10 MB/s, plus a 2 → 20 → 2 MB/s burst. The harness captured every emitted record while following file rotations. Both builds served 1,200 roster requests per trial and returned an exact 900 kB log reply to a slow reader. At 10 MB/s, decoded roster P95 went from 2.87 to 1.65 ms and daemon CPU rose from 18.49% to 35.33% of one core. These single short windows measure the latency and CPU tradeoff at those rates.
 
 ### Soak comparison with OxMgr
 
-The comparison uses a kpm source build and the published Rust OxMgr v0.6.0 binary. Both supervise 100 workers. Ten workers emit a 200-byte line about every 20 ms, and 20 clients each issue ten full-roster requests per second over loopback. The harness forces one worker failure every 30 seconds and checks recovery, retained log records, and shutdown. Daemon CPU and RSS exclude the workers and the client. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+Each build ran for 900 seconds in sequence with 100 workers. Ten wrote about 200 bytes every 20 ms. Twenty clients each requested a full roster ten times per second over loopback. The harness injected one worker failure every 30 seconds. Each build recovered all 29 failures, served about 180,000 valid replies with zero request errors, preserved contiguous retained log records, and shut down with zero surviving child processes. CPU and RSS cover the daemon alone. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
 
-Each implementation ran for 15 minutes in sequence on the same Apple M6 Mac (macOS arm64). kpm used 35.1% less daemon CPU and 80.0% less median RSS. Its graceful shutdown took 1.154 seconds. Both recovered all 29 injected failures, served about 180,000 valid roster requests with zero request errors, and shut down without leaving child processes.
+| Metric | kpm `1ae5ff0` | kpm v0.2.2 | OxMgr v0.6.0 |
+| --- | ---: | ---: | ---: |
+| All workers ready | 1.334 s | 0.218 s | 0.386 s |
+| Full-roster wire P95 | 2.03 ms | 0.79 ms | 1.28 ms |
+| Full-roster decoded and validated P95 | 2.38 ms | 1.57 ms | 1.90 ms |
+| Daemon CPU, percentage of one core | 6.39% | 6.26% | 8.81% |
+| Median daemon RSS | 3,856 KiB | 6,592 KiB | 19,920 KiB |
+| Median injected-failure recovery | 59.18 ms | 43.14 ms | 21.53 ms |
+| Graceful shutdown | 1.221 s | 0.066 s | 20.256 s |
 
-| Metric | kpm source build | OxMgr v0.6.0 |
-| --- | ---: | ---: |
-| Daemon CPU (% of one core) | 6.90% | 10.63% |
-| Daemon RSS median | 3.77 MiB | 18.86 MiB |
-| Full-roster wire P95 | 1.77 ms | 1.28 ms |
-| Full-roster P95 including JSON decode and validation | 2.05 ms | 2.16 ms |
-| Time until all workers are ready | 1.136 s | 0.375 s |
-| Median injected-failure recovery | 56.62 ms | 38.30 ms |
-| Graceful shutdown | 1.154 s | 20.200 s |
+Native roster responses expose different fields. Median payloads were 21,638 bytes, 21,642 bytes, and 147,778 bytes in table order. The workloads retain each manager's log policy. kpm rotates during writes, and OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
-The native roster responses have different fields. Median payloads were 21,544 bytes for kpm and 147,680 bytes for OxMgr. Both preserved well-formed retained log records without sequence gaps. kpm rotated all ten writers during the run. OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
-
-A separate 30-second run per build compared the released kpm v0.2.1 to the optimized source build on the same 100-worker workload. Full-roster wire P95 fell from 12.77 ms to 1.60 ms. Daemon CPU went from 6.20% to 6.43% of one core.
-
-Run on an otherwise idle POSIX host with Python 3.8 or later. The macOS measurements also use `ps` and `lsof`. Leave `RUST_LOG` unset to use the same OxMgr log level.
+Run the harness from the checkout with unpacked binaries and their helpers. Use Python 3.8 or later and keep `RUST_LOG` unset. The macOS measurements also use `ps` and `lsof`. The archive contains run parameters, binary digests, startup traces and individual measurements. [Benchmark results](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
 
 ```sh
-bench_prefix=$(mktemp -d)
-KPM_K=/path/to/k-v0.2.2 ./install.sh --prefix "$bench_prefix"
-python3 tests/compare_oxmgr.py --kpm "$bench_prefix/bin/kpm" \
-  --oxmgr /path/to/oxmgr --seconds 900 --crash-every 30 \
-  --restart-delay 0 --shutdown-timeout 45 --progress-every 60 --output soak.json
+python3 tests/benchmark_lifecycle.py /path/to/baseline/kpm startup \
+  --against /path/to/v0.2.2/kpm --repeat 5
+python3 tests/compare_oxmgr.py --kpm /path/to/baseline/kpm \
+  --candidate /path/to/v0.2.2/kpm --oxmgr /path/to/oxmgr \
+  --order kpm,candidate,oxmgr --seconds 900 --workers 100 --writers 10 \
+  --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
+  --shutdown-timeout 45 --progress-every 60 --output soak.json
 ```
 
 ## CLI reference
@@ -343,6 +355,7 @@ python3 tests/install.py
 
 # Hold a large log reply unread while other control clients make requests.
 python3 tests/control_io.py "$HOME/.local/bin/kpm"
+python3 tests/autostart.py "$HOME/.local/bin/kpm"
 
 # Check module boundaries and run load tests against an installed binary.
 python3 tests/architecture.py
@@ -351,6 +364,8 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 ```
 
 The load test runs 100 workers, including 10 log writers, and 20 status clients. Its acceptance targets are status P95 ≤ 200 ms, supervision loop P99 ≤ 250 ms, and RSS variation ≤ 8 MiB, with file descriptors returning near baseline and zero log disk errors.
+
+The release suite runs `check.k`, the installer suite and the focused daemon tests on macOS arm64, Linux arm64 and Linux x86_64 under WSL 2. The macOS bundle targets macOS 13 and was tested on macOS 27.2.1. The Linux bundles require glibc symbols through 2.34 and were tested with glibc 2.35 and 2.39. The Intel macOS installer path is covered by the fixture suite.
 
 ## License
 
