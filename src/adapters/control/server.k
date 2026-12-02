@@ -720,14 +720,19 @@ fn wait_control(listener: i64, process_fd: i32, deadline: i64, waiting: LaunchWa
         }
     }
     let remaining = deadline - clock_ns();
-    if remaining <= 0 { return; }
+    if remaining <= 0 {
+        // An overdue maintenance pass must still give the nonblocking
+        // process queue a chance to report output and exits next iteration.
+        waiting.process_ready = process_fd >= 0;
+        return;
+    }
     let timeout_ms = (remaining + 999999) / 1000000;
     let ready = kpm_wait_control(readable[..reads], writable[..writes], waiting.fds[..],
                                  waiting.ready[..], process_fd, timeout_ms as i32);
     if ready < 0 {
         sleep_ms(timeout_ms);
     }
-    waiting.process_ready = ready > 0;
+    waiting.process_ready = process_fd >= 0 && ready != 0;
 }
 
 fn open_unix_listener() -> i64 {

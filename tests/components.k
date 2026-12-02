@@ -12,6 +12,7 @@ import kpm_core.infrastructure.logs.store;
 import kpm_core.infrastructure.ota;
 import kpm_core.application.supervisor;
 import kpm_core.application.lifecycle;
+import kpm_core.adapters.control.server;
 import kpm_core.adapters.control.sha1;
 
 namespace kpm_test;
@@ -380,4 +381,12 @@ fn check_log_ring() {
     expect(kpm::read_worker_tail(log, 1, kpm::LOG_RING_SIZE, tail) &&
            tail.len == kpm::LOG_RING_SIZE && tail[0] == 'Y' && tail[1] == 'P' &&
            tail[tail.len - 1] == 'Z', "in-memory log tail keeps the suffix of an oversized chunk");
+}
+
+fn check_overdue_control_wait() {
+    var waiting = kpm::LaunchWait {};
+    kpm::wait_control(-1, 0, -1, waiting);
+    expect(waiting.process_ready, "overdue control waits check the process event queue on the next pass");
+    kpm::wait_control(-1, -1, -1, waiting);
+    expect(!waiting.process_ready, "overdue control waits clear the event flag on the polling backend");
 }

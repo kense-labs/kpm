@@ -52,6 +52,7 @@ fn run_suite() -> i64 {
     check_engine();
     check_action_deadline();
     check_log_ring();
+    check_overdue_control_wait();
     if fails == 0 { check_e2e(); }
     else { kpm::engine_reset(); }
     stop_daemon();

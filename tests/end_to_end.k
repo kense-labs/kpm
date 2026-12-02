@@ -1199,13 +1199,14 @@ fn scene_log_history() {
     if !start_daemon() { return; }
     if !must(run_lines("", false, "start\nhistory", 10000) == 0 &&
              wait_info("history", "\"state\":\"EXITED\"", 15000), "producer writes enough lines to rotate") { return; }
-    var rotated: u8[>..] = [];
-    root_join("logs/history.log.1", rotated);
-    if !must(file_exists(rotated), "log has a rotated file") { return; }
+    // The logs request waits for the disk writer to drain submitted output.
     if !must(run_lines("", false, "logs\nhistory\n--tail\n3500", 10000) == 0 &&
              count_text(cli_out, "\n") == 3501 &&
              kpm::contains_text(cli_out, "08500 ") &&
              kpm::contains_text(cli_out, "11999 "), "tail reads 3500 lines across the rotation boundary") { return; }
+    var rotated: u8[>..] = [];
+    root_join("logs/history.log.1", rotated);
+    if !must(file_exists(rotated), "log has a rotated file") { return; }
     if !must(run_lines("", false, "logs\nall\n--tail\n1", 10000) == 0 &&
              kpm::contains_text(cli_out, "11999 "), "logs accepts the all target") { return; }
     shutdown_daemon();
@@ -1731,6 +1732,32 @@ fn start_https(script: u8[:], cert: u8[:], key: u8[:], web: u8[:], port: i64&) -
     return true;
 }
 
+fn make_ota_certificate(directory: u8[:], cert: u8[:]) -> bool {
+    // A guest wall clock can step backward after generating the fixture.
+    let script = str(
+        "set -eu\ncd \"$1\"\n: > index\nprintf '01\\n' > serial\n",
+        "cat > ca.cnf <<'END_CONFIG'\n[ca]\ndefault_ca = ota\n[ota]\n",
+        "new_certs_dir = .\ndatabase = index\nserial = serial\nprivate_key = key.pem\n",
+        "default_md = sha256\npolicy = policy\nx509_extensions = extensions\n",
+        "[policy]\ncommonName = supplied\n[extensions]\nbasicConstraints = critical,CA:TRUE\n",
+        "subjectAltName = DNS:127.0.0.1,IP:127.0.0.1\nEND_CONFIG\n",
+        "/usr/bin/openssl req -new -newkey rsa:2048 -keyout key.pem -out req.pem -nodes -subj /CN=127.0.0.1\n",
+        "start=$(/usr/bin/python3 -c 'import time; print(time.strftime(\"%Y%m%d%H%M%SZ\", time.gmtime(time.time() - 86400)))')\n",
+        "/usr/bin/openssl ca -batch -selfsign -config ca.cnf -startdate \"$start\" -days 1 -in req.pem -out cert.pem\n");
+    var argv: u8[>..] = [];
+    arg_add(argv, "/bin/sh");
+    arg_add(argv, "-c");
+    arg_add(argv, script);
+    arg_add(argv, "kpm-ota-certificate");
+    arg_add(argv, directory);
+    kpm::finish_argv(argv);
+    var cout: u8[>..] = [];
+    var cerr: u8[>..] = [];
+    if spawn_wait(argv, cout, cerr, 20000) == 0 && file_exists(cert) { return true; }
+    write_stderr(cerr);
+    return false;
+}
+
 fn scene_ota() {
     new_root();
     if !must(write_server(0, "", 0), "write ota server block") { return; }
@@ -1751,30 +1778,7 @@ fn scene_ota() {
     root_join("certs/cert.pem", cert);
     var key: u8[>..] = [];
     root_join("certs/key.pem", key);
-    var argv: u8[>..] = [];
-    arg_add(argv, "/usr/bin/openssl");
-    arg_add(argv, "req");
-    arg_add(argv, "-x509");
-    arg_add(argv, "-newkey");
-    arg_add(argv, "rsa:2048");
-    arg_add(argv, "-keyout");
-    arg_add(argv, key);
-    arg_add(argv, "-out");
-    arg_add(argv, cert);
-    arg_add(argv, "-days");
-    arg_add(argv, "1");
-    arg_add(argv, "-nodes");
-    arg_add(argv, "-subj");
-    arg_add(argv, "/CN=127.0.0.1");
-    arg_add(argv, "-addext");
-    arg_add(argv, "subjectAltName=DNS:127.0.0.1,IP:127.0.0.1");
-    kpm::finish_argv(argv);
-    var cout: u8[>..] = [];
-    var cerr: u8[>..] = [];
-    if !must(spawn_wait(argv, cout, cerr, 20000) == 0 && file_exists(cert), "create the ota certificate") {
-        write_stderr(cerr);
-        return;
-    }
+    if !must(make_ota_certificate(cert_dir, cert), "create the ota certificate") { return; }
     daemon_env.clear();
     var env_line: u8[>..] = [];
     env_line.append("KPM_OTA_CA=");
