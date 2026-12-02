@@ -110,6 +110,12 @@ int64_t kpm_read_at(int32_t fd, int64_t offset, sl_u8 out) {
     return n;
 }
 
+void kpm_copy_bytes(sl_u8 out, sl_u8 bytes) {
+    if (out.len == bytes.len && bytes.len > 0) {
+        memcpy(out.data, bytes.data, (size_t)bytes.len);
+    }
+}
+
 uint8_t kpm_mkdtemp(sl_u8 path) {
     return path.len > 0 && path.data[path.len - 1] == 0 &&
            mkdtemp((char *)path.data) != NULL;
@@ -291,18 +297,59 @@ static size_t poll_handles(struct pollfd *fds, size_t count, sl_i64 handles, sho
     return count;
 }
 
-int32_t kpm_wait_control(sl_i64 readable, sl_i64 writable, int32_t timeout_ms) {
-    /* Two listeners plus read and write interests for all control peers and log streams. */
-    struct pollfd fds[2 + 2 * (64 + 128)];
-    int64_t capacity = sizeof(fds) / sizeof(fds[0]);
+/* Strong symbols in an event-capable K runtime replace these defaults. */
+__attribute__((weak, noinline)) int32_t k_os_proc_events_fd(void) { return -1; }
+__attribute__((weak, noinline)) int32_t k_os_proc_events(sl_i64 out) {
+    (void)out;
+    return -1;
+}
+__attribute__((weak, noinline)) void k_os_proc_events_close(void) {}
+
+int32_t kpm_proc_events_fd(void) {
+    return k_os_proc_events_fd();
+}
+
+int32_t kpm_proc_events(sl_i64 out) {
+    return k_os_proc_events(out);
+}
+
+void kpm_proc_events_close(void) {
+    k_os_proc_events_close();
+}
+
+/* The return value is readiness of the process event queue, or -1 on error. */
+int32_t kpm_wait_control(sl_i64 readable, sl_i64 writable, sl_i64 launch_fds,
+                         sl_i64 launch_ready, int32_t process_fd, int32_t timeout_ms) {
+    enum { control_capacity = 2 + 2 * (64 + 128), launch_capacity = 4096 };
+    struct pollfd fds[control_capacity + launch_capacity + 1];
+    int64_t capacity = control_capacity;
     if (readable.len < 0 || readable.len > capacity ||
         writable.len < 0 || writable.len > capacity - readable.len ||
+        launch_fds.len < 0 || launch_fds.len > launch_capacity ||
+        launch_ready.len != launch_fds.len ||
         timeout_ms < 0) return -1;
     size_t count = poll_handles(fds, 0, readable, POLLIN);
     count = poll_handles(fds, count, writable, POLLOUT);
+    size_t launch_at = count;
+    for (int64_t i = 0; i < launch_fds.len; ++i) {
+        int64_t fd = launch_fds.data[i];
+        fds[count++] = (struct pollfd){ .fd = (fd >= 0 && fd <= INT_MAX) ? (int)fd : -1,
+                                      .events = POLLIN };
+        launch_ready.data[i] = 0;
+    }
+    size_t process_at = count;
+    if (process_fd >= 0) {
+        fds[count++] = (struct pollfd){ .fd = process_fd, .events = POLLIN };
+    }
     int result = poll(fds, (nfds_t)count, timeout_ms);
+    if (result > 0) {
+        for (int64_t i = 0; i < launch_fds.len; ++i) {
+            launch_ready.data[i] = fds[launch_at + (size_t)i].revents != 0;
+        }
+    }
     /* Let the caller check for cancellation when interrupted. */
-    return result < 0 && errno == EINTR ? 0 : result;
+    if (result < 0) return errno == EINTR ? 0 : -1;
+    return result > 0 && process_fd >= 0 && fds[process_at].revents != 0;
 }
 
 struct log_write {
@@ -317,8 +364,8 @@ static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t log_rotation = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t log_ready = PTHREAD_COND_INITIALIZER;
 static struct log_write *log_head, *log_tail;
-static size_t log_queued;
-static int64_t log_submitted, log_processed, log_failures;
+static size_t log_queued, log_high_water;
+static int64_t log_submitted, log_processed, log_failures, log_rejected_bytes;
 static int log_worker_started;
 
 int64_t kpm_log_snapshot(sl_u8 path) {
@@ -384,19 +431,17 @@ uint8_t kpm_log_enqueue(sl_u8 path, sl_u8 bytes) {
     if (path.len == 9 && memcmp(path.data, "/dev/null", 9) == 0) return 1;
     size_t cost = sizeof(struct log_write) + (size_t)bytes.len;
     pthread_mutex_lock(&log_mutex);
-    if (log_queued + cost > limit) { pthread_mutex_unlock(&log_mutex); return 0; }
+    if (log_queued + cost > limit) goto reject;
     struct log_write *job = malloc(cost);
     if (!job || !copy_path(path, job->path)) {
         free(job);
-        pthread_mutex_unlock(&log_mutex);
-        return 0;
+        goto reject;
     }
     if (!log_worker_started) {
         pthread_t thread;
         if (pthread_create(&thread, NULL, log_worker, NULL) != 0) {
             free(job);
-            pthread_mutex_unlock(&log_mutex);
-            return 0;
+            goto reject;
         }
         pthread_detach(thread);
         log_worker_started = 1;
@@ -409,10 +454,16 @@ uint8_t kpm_log_enqueue(sl_u8 path, sl_u8 bytes) {
     else log_head = job;
     log_tail = job;
     log_queued += cost;
+    if (log_high_water < log_queued) log_high_water = log_queued;
     log_submitted++;
     pthread_cond_signal(&log_ready);
     pthread_mutex_unlock(&log_mutex);
     return 1;
+
+reject:
+    log_rejected_bytes += bytes.len;
+    pthread_mutex_unlock(&log_mutex);
+    return 0;
 }
 
 int64_t kpm_log_submitted(void) {
@@ -429,9 +480,11 @@ int64_t kpm_log_processed(void) {
     return count;
 }
 
-int64_t kpm_log_failures(void) {
+void kpm_log_stats(sl_i64 out) {
+    if (out.len != 3) return;
     pthread_mutex_lock(&log_mutex);
-    int64_t count = log_failures;
+    out.data[0] = log_failures;
+    out.data[1] = (int64_t)log_high_water;
+    out.data[2] = log_rejected_bytes;
     pthread_mutex_unlock(&log_mutex);
-    return count;
 }

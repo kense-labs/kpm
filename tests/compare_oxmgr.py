@@ -507,7 +507,8 @@ def trial(label, kind, binary, options):
                 status, _, _ = manager.request("status")
                 diagnostics = {
                     name: status[name]
-                    for name in ("tick_delay_p99_ms", "tick_delay_max_ms", "log_disk_errors")
+                    for name in ("tick_delay_p99_ms", "tick_delay_max_ms", "log_disk_errors",
+                                 "log_queue_high_water_bytes", "log_queue_rejected_bytes", "process_events")
                     if name in status
                 }
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -546,6 +547,7 @@ def trial(label, kind, binary, options):
             and shutdown["shutdown_mode"] == "native shutdown" and shutdown["shutdown_returncode"] == 0
             and not shutdown["orphan_pids"] and not shutdown["known_worker_pids_alive_after_cleanup"]
             and not diagnostics.get("log_disk_errors")
+            and not diagnostics.get("log_queue_rejected_bytes")
             and (kind != "kpm" or logs["max_worker_retained_bytes"] <= 2 * 1024 * 1024)
         )
         return result

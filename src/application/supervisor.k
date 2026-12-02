@@ -72,6 +72,9 @@ var workers: Worker[>..<] = [];
 var workers_by_program: i64[>..<] = [];
 var next_worker: i64[>..<] = [];
 var worker_index: dictionary<u64, i64> = dictionary<u64, i64> {};
+var worker_process_index: dictionary<i64, i64> = dictionary<i64, i64> {};
+var job_process_index: dictionary<i64, i64> = dictionary<i64, i64> {};
+var track_process_events = false;
 var jobs: Job[>..<] = [];
 var want_run: bool = true;
 var shutting_down: bool = false;
@@ -100,6 +103,7 @@ fn engine_reset() {
         kpm_close_fd(jobs[i].report);
     }
     jobs.clear();
+    clear(job_process_index);
     workers.clear();
     rebuild_worker_index();
     reset_log_storage();
@@ -140,6 +144,7 @@ fn start_job(line: u8[:], cwd: u8[:], user: u8[:], envb: u8[:],
     if id <= 0 { return -1; }
     let limit = if timeout_ms > 0 { timeout_ms } else { 5000 };
     jobs[slot] = Job { proc: id, report: report, deadline: clock_ns() + limit * 1000000, kind: kind };
+    if track_process_events { insert(job_process_index, id, slot); }
     return id;
 }
 
@@ -255,12 +260,14 @@ fn schedule_restart(wi: i64, code: i64) {
     let wait = restart_backoff_ms(workers[wi].spec.backoff_ms, workers[wi].restarts);
     workers[wi].state = ST_BACKOFF;
     workers[wi].started_ns = clock_ns() + wait * 1000000;
+    lifecycle_trace("backoff-armed", str_get(workers[wi].name));
     fire_event("BACKOFF", pi, wi, code);
 }
 
 fn on_exit(wi: i64) {
     if workers[wi].proc_id <= 0 { return; }
     if workers[wi].exit_drain_until == 0 {
+        lifecycle_trace("exit-observed", str_get(workers[wi].name));
         kpm_kill_group(workers[wi].os_pid, 9);
         workers[wi].exit_drain_until = clock_ns() + 500000000;
     }
@@ -268,8 +275,11 @@ fn on_exit(wi: i64) {
         if clock_ns() < workers[wi].exit_drain_until { return; }
         workers[wi].log.errors += 1;
     }
-    let code = proc_wait(workers[wi].proc_id) as i64;
-    proc_close(workers[wi].proc_id);
+    lifecycle_trace("drained", str_get(workers[wi].name));
+    let id = workers[wi].proc_id;
+    let code = proc_wait(id) as i64;
+    proc_close(id);
+    if track_process_events { remove(worker_process_index, id); }
     workers[wi].proc_id = -1;
     workers[wi].os_pid = 0;
     workers[wi].exit_drain_until = 0;
@@ -317,14 +327,16 @@ fn build_env(wi: i64, envb: u8[>..]&) {
     envb.push(0);
 }
 
-fn ensure_workers(pi: i64) {
+fn ensure_workers(pi: i64, building_initial_index: bool = false) {
     if programs[pi].id == 0 {
         programs[pi].id = next_program_id;
         next_program_id += 1;
     }
     var have = 0;
-    for i in workers.len {
-        if !workers[i].removed && workers[i].prog == pi { have += 1; }
+    if !building_initial_index {
+        for i in workers.len {
+            if !workers[i].removed && workers[i].prog == pi { have += 1; }
+        }
     }
     let want = programs[pi].numprocs;
     let before = workers.len;
@@ -338,7 +350,7 @@ fn ensure_workers(pi: i64) {
         assign_log_path(wi);
         have += 1;
     }
-    if workers.len != before { rebuild_worker_index(); }
+    if !building_initial_index && workers.len != before { rebuild_worker_index(); }
 }
 
 fn reconcile_workers(pi: i64) {
@@ -373,6 +385,13 @@ fn apply_worker_spec(wi: i64, pi: i64) {
 }
 
 fn materialize_stopped() {
+    if workers.len == 0 {
+        for pi in programs.len {
+            if !programs[pi].removed { ensure_workers(pi, true); }
+        }
+        rebuild_worker_index();
+        return;
+    }
     for pi in programs.len {
         if !programs[pi].removed { reconcile_workers(pi); }
     }
@@ -472,6 +491,7 @@ fn launch_reason(code: i32) -> const u8[:] {
 fn mark_running(wi: i64) {
     workers[wi].state = ST_RUNNING;
     workers[wi].start_failures = 0;
+    lifecycle_trace("ready", str_get(workers[wi].name));
     fire_event("RUNNING", workers[wi].prog, wi, 0);
     if !workers[wi].posted_start {
         workers[wi].posted_start = true;
@@ -496,12 +516,15 @@ fn spawn_worker(wi: i64) -> bool {
     build_env(wi, envb);
     resolve_path(str_get(workers[wi].spec.cwd), cwd);
     let user = str_get(workers[wi].spec.user_name);
+    lifecycle_trace("spawn-start", str_get(workers[wi].name));
     let id, fd = spawn_managed(argv, cwd, user, envb, "");
+    lifecycle_trace("spawn-return", str_get(workers[wi].name));
     if id <= 0 {
         fail_launch(wi, if user.len > 0 { 'U' } else { 'X' });
         return false;
     }
     workers[wi].proc_id = id;
+    if track_process_events { insert(worker_process_index, id, wi); }
     workers[wi].os_pid = 0;
     workers[wi].launch_fd = fd;
     workers[wi].launch_seen = false;
@@ -513,6 +536,7 @@ fn spawn_worker(wi: i64) -> bool {
     fire_event("STARTING", workers[wi].prog, wi, 0);
     if fd < 0 {
         workers[wi].started_ns = clock_ns();
+        lifecycle_trace("exec-confirmed", str_get(workers[wi].name));
         if workers[wi].spec.startsecs <= 0 { mark_running(wi); }
     }
     return true;
@@ -535,6 +559,7 @@ fn advance_launch(wi: i64, now: i64) {
         if workers[wi].stop_intent { return; }
         if event == 0 && workers[wi].launch_seen {
             workers[wi].started_ns = now;
+            lifecycle_trace("exec-confirmed", str_get(workers[wi].name));
             if workers[wi].spec.startsecs <= 0 { mark_running(wi); }
         } else {
             fail_launch(wi, event);
@@ -635,43 +660,106 @@ fn finish_job(id: i64, kind: i64, code: i32) {
     }
 }
 
-fn poll_jobs(now: i64) {
+fn read_job_report(i: i64) {
+    if jobs[i].report < 0 || jobs[i].os_pid != 0 { return; }
+    let record = kpm_exec_event(jobs[i].report);
+    if record > 0 && (record & 255) == 'R' { jobs[i].os_pid = record >> 8; }
+}
+
+fn update_job_events(i: i64, mask: i32) -> bool {
+    if mask <= 0 { return false; }
+    let id = jobs[i].proc;
+    if (mask & 3) != 0 { discard_job_output(id); }
+    if (mask & 4) == 0 { return false; }
+    kpm_kill_group(jobs[i].os_pid, 9);
+    let code = proc_wait(id);
+    proc_close(id);
+    if track_process_events { remove(job_process_index, id); }
+    let kind = jobs[i].kind;
+    kpm_close_fd(jobs[i].report);
+    jobs[i] = Job {};
+    finish_job(id, kind, code);
+    return true;
+}
+
+fn poll_jobs(now: i64, poll_children: bool) {
     for i in jobs.len {
         let id = jobs[i].proc;
         if id <= 0 { continue; }
-        if jobs[i].report >= 0 && jobs[i].os_pid == 0 {
-            let record = kpm_exec_event(jobs[i].report);
-            if record > 0 && (record & 255) == 'R' { jobs[i].os_pid = record >> 8; }
-        }
-        let mask = proc_poll(id, 0);
-        if (mask & 3) != 0 { discard_job_output(id); }
-        if (mask & 4) != 0 {
-            kpm_kill_group(jobs[i].os_pid, 9);
-            let code = proc_wait(id);
-            proc_close(id);
-            let kind = jobs[i].kind;
-            kpm_close_fd(jobs[i].report);
-            jobs[i] = Job {};
-            finish_job(id, kind, code);
-        } else if now >= jobs[i].deadline && !jobs[i].timed_out {
+        read_job_report(i);
+        if poll_children && update_job_events(i, proc_poll(id, 0)) { continue; }
+        if now >= jobs[i].deadline && !jobs[i].timed_out {
             jobs[i].timed_out = true;
             proc_kill(id, 9);
         }
     }
 }
 
-fn tick() {
+fn update_worker_events(wi: i64, mask: i32) -> bool {
+    if mask <= 0 { return false; }
+    if (mask & 3) != 0 { drain(wi); }
+    if (mask & 4) == 0 { return false; }
+    on_exit(wi);
+    return true;
+}
+
+fn advance_launch_event(wi: i64, now: i64, mask: i32 = 0) {
+    let had_report = workers[wi].launch_fd >= 0;
+    advance_launch(wi, now);
+    // As in the periodic pass, reconcile an already exited child before
+    // admitting a downstream program after its exec confirmation.
+    var observed = mask;
+    if had_report && workers[wi].launch_fd < 0 && (mask & 4) == 0 {
+        let polled = proc_poll(workers[wi].proc_id, 0);
+        if polled > 0 { observed |= polled; }
+    }
+    update_worker_events(wi, observed);
+}
+
+fn consume_process_events(now: i64) -> i32 {
+    var events: i64[512] = [0; 512];
+    let count = kpm_proc_events(events);
+    if count <= 0 { return count; }
+    for i in count as i64 {
+        let id = events[i * 2];
+        let mask = events[i * 2 + 1] as i32;
+        let worker = dict_probe(worker_process_index, id);
+        if worker >= 0 {
+            let wi = worker_process_index.slots[worker].val;
+            if wi >= workers.len || workers[wi].proc_id != id || workers[wi].removed { continue; }
+            advance_launch_event(wi, now, mask);
+            continue;
+        }
+        let job = dict_probe(job_process_index, id);
+        if job >= 0 {
+            let j = job_process_index.slots[job].val;
+            if j >= jobs.len || jobs[j].proc != id { continue; }
+            read_job_report(j);
+            update_job_events(j, mask);
+        }
+    }
+    return count;
+}
+
+fn tick(poll_children: bool = true) {
     let now = clock_ns();
-    poll_jobs(now);
+    poll_jobs(now, poll_children);
     for wi in workers.len {
         if workers[wi].removed { continue; }
         let pi = workers[wi].prog;
         if pi < 0 || pi >= programs.len { continue; }
         if workers[wi].proc_id > 0 {
-            advance_launch(wi, now);
-            let mask = proc_poll(workers[wi].proc_id, 0);
-            if (mask & 1) != 0 || (mask & 2) != 0 { drain(wi); }
-            if (mask & 4) != 0 { on_exit(wi); continue; }
+            if poll_children {
+                advance_launch(wi, now);
+                if update_worker_events(wi, proc_poll(workers[wi].proc_id, 0)) { continue; }
+            } else {
+                if workers[wi].launch_fd >= 0 { advance_launch_event(wi, now); }
+                if workers[wi].proc_id <= 0 { continue; }
+                if workers[wi].exit_drain_until > 0 {
+                    on_exit(wi);
+                    continue;
+                }
+            }
             if workers[wi].state == ST_STOPPING {
                 let limit = workers[wi].spec.stopsecs;
                 if now - workers[wi].stop_req_ns >= limit * 1000000000 { proc_kill(workers[wi].proc_id, 9); }
@@ -699,12 +787,16 @@ fn tick() {
 
 fn rebuild_worker_index() {
     clear(worker_index);
+    if track_process_events { clear(worker_process_index); }
     workers_by_program.clear();
     next_worker.clear();
     workers_by_program.resize(programs.len, -1);
     next_worker.resize(workers.len, -1);
     for wi in workers.len {
         let pi = workers[wi].prog;
+        if track_process_events && !workers[wi].removed && workers[wi].proc_id > 0 {
+            insert(worker_process_index, workers[wi].proc_id, wi);
+        }
         if workers[wi].removed || pi < 0 || pi >= programs.len || programs[pi].removed { continue; }
         insert(worker_index, hash(str_get(workers[wi].name)), wi);
         next_worker[wi] = workers_by_program[pi];

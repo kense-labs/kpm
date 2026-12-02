@@ -26,8 +26,10 @@ RELEASE = "klang-v0.2.2-" + {
     ("Linux", "x86_64"): "linux-x64",
 }[(platform.system(), platform.machine())]
 ORIGIN = f"/kense-labs/klang/releases/download/v0.2.2/{RELEASE}.tar.gz"
-BUNDLE = "kpm-v0.2.1-macos-arm64"
-BUNDLE_ORIGIN = f"/kense-labs/kpm/releases/download/v0.2.1/{BUNDLE}.tar.gz"
+KPM_RELEASE = re.search(r"^kpm_version=(v[0-9.]+)$",
+                        (REPO / "install.sh").read_text(), re.MULTILINE).group(1)
+BUNDLE = f"kpm-{KPM_RELEASE}-macos-arm64"
+BUNDLE_ORIGIN = f"/kense-labs/kpm/releases/download/{KPM_RELEASE}/{BUNDLE}.tar.gz"
 COMPILER = """#!/bin/sh
 set -eu
 while [ "$1" != -o ]; do shift; done
@@ -325,7 +327,7 @@ class InstallTest(unittest.TestCase):
         identity = ["-c", "user.name=KPM test", "-c", "user.email=kpm-test@example.invalid"]
         command(git, *identity, "-c", "commit.gpgSign=false",
                 "commit", "-qm", "release files", cwd=self.source)
-        command(git, *identity, "-c", "tag.gpgSign=false", "tag", "-am", "release", "v0.2.1",
+        command(git, *identity, "-c", "tag.gpgSign=false", "tag", "-am", "release", KPM_RELEASE,
                 cwd=self.source)
         commit = command(git, "rev-parse", "HEAD", cwd=self.source).stdout.decode().strip()
         self.fake_command("git", "#!/usr/bin/env python3\nimport os, sys\n"

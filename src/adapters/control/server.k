@@ -359,8 +359,17 @@ fn handle_request(line: u8[:], out: u8[>..]&, peer: i64, roster: u8[>..]&) {
         json_string(out, VERSION);
         out.append(",\"dropped_log_subscribers\":");
         out.append(str(dropped_log_subs));
+        var log_stats: i64[3] = [0; 3];
+        kpm_log_stats(log_stats);
         out.append(",\"log_disk_errors\":");
-        out.append(str(kpm_log_failures()));
+        out.append(str(log_stats[0]));
+        out.append(",\"log_queue_high_water_bytes\":");
+        out.append(str(log_stats[1]));
+        out.append(",\"log_queue_rejected_bytes\":");
+        out.append(str(log_stats[2]));
+        out.append(",\"process_events\":");
+        if track_process_events && kpm_proc_events_fd() >= 0 { out.append("true"); }
+        else { out.append("false"); }
         out.append(",\"operation\":");
         out.append(str(action_id));
         out.append(",\"ota_operation\":");
@@ -619,12 +628,12 @@ fn write_peer(i: i64) -> bool {
     return false;
 }
 
-fn pump_control(listener: i64, supervision_due: bool, roster: u8[>..]&) {
+fn pump_control(listener: i64, supervision_due: bool, event_progress: bool, roster: u8[>..]&) {
     if want_run {
         if unix_listener > 0 { accept_peers(unix_listener); }
         accept_peers(listener);
     }
-    if supervision_due {
+    if supervision_due || event_progress {
         pump_ota_reply();
         pump_process_action();
     }
@@ -644,7 +653,31 @@ fn pump_control(listener: i64, supervision_due: bool, roster: u8[>..]&) {
     pump_log_subs();
 }
 
-fn wait_control(listener: i64, deadline: i64) {
+root struct LaunchWait {
+    indices: i64[>..<] = [],
+    fds: i64[>..<] = [],
+    ready: i64[>..<] = [],
+    process_ready: bool = false,
+}
+
+fn advance_ready_launches(waiting: LaunchWait&, now: i64) -> bool {
+    var progressed = false;
+    for i in waiting.ready.len {
+        if waiting.ready[i] == 0 { continue; }
+        let wi = waiting.indices[i];
+        if wi >= workers.len || workers[wi].proc_id <= 0 ||
+            workers[wi].launch_fd != waiting.fds[i] as i32 { continue; }
+        advance_launch_event(wi, now);
+        progressed = true;
+    }
+    return progressed;
+}
+
+fn wait_control(listener: i64, process_fd: i32, deadline: i64, waiting: LaunchWait&) {
+    waiting.indices.clear();
+    waiting.fds.clear();
+    waiting.ready.clear();
+    waiting.process_ready = false;
     var readable: i64[2 + CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT] = [0; 2 + CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT];
     var writable: i64[CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT] = [0; CONTROL_CLIENT_LIMIT + LOG_SUB_LIMIT];
     var reads = 0;
@@ -677,12 +710,24 @@ fn wait_control(listener: i64, deadline: i64) {
             writes += 1;
         }
     }
+    if action_id > 0 && !shutting_down {
+        for wi in workers.len {
+            if workers[wi].proc_id > 0 && workers[wi].launch_fd >= 0 {
+                waiting.indices.push(wi);
+                waiting.fds.push(workers[wi].launch_fd);
+                waiting.ready.push(0);
+            }
+        }
+    }
     let remaining = deadline - clock_ns();
     if remaining <= 0 { return; }
     let timeout_ms = (remaining + 999999) / 1000000;
-    if kpm_wait_control(readable[..reads], writable[..writes], timeout_ms as i32) < 0 {
+    let ready = kpm_wait_control(readable[..reads], writable[..writes], waiting.fds[..],
+                                 waiting.ready[..], process_fd, timeout_ms as i32);
+    if ready < 0 {
         sleep_ms(timeout_ms);
     }
+    waiting.process_ready = ready > 0;
 }
 
 fn open_unix_listener() -> i64 {
@@ -748,12 +793,19 @@ fn serve() -> i64 {
     write_stdout("\n");
     flush_stdout();
     install_cancel_handlers();
+    var process_poll: u8[>..] = [];
+    track_process_events = !(env("KPM_PROCESS_POLL", process_poll) && process_poll[..] == "1") &&
+                           kpm_proc_events_fd() >= 0;
+    defer kpm_proc_events_close();
     materialize_stopped();
+    lifecycle_trace("workers-materialized");
     arm_intervals();
     var initial: u8[>..] = [];
     start_control_action("autostart", "", false, -1, false, initial);
+    lifecycle_trace("plan-built");
     if initial.len > 0 { dlog(initial); }
     var next_tick = 0;
+    var waiting = LaunchWait {};
     // Serialize the full roster once between worker polls or edits.
     var roster: u8[>..] = [];
     while want_run {
@@ -765,16 +817,31 @@ fn serve() -> i64 {
             if initial.len > 0 { dlog(initial); want_run = false; }
         }
         let now = clock_ns();
+        var process_fd: i32 = if track_process_events { kpm_proc_events_fd() } else { -1 };
+        var resumed = false;
+        if waiting.process_ready && process_fd >= 0 {
+            let events = consume_process_events(now);
+            if events < 0 {
+                process_fd = -1;
+                next_tick = 0;
+            } else if events > 0 {
+                roster.clear();
+                resumed = true;
+            }
+        }
         let supervision_due = now >= next_tick;
         if supervision_due {
             roster.clear();
             sample_loop_delay();
-            tick();
+            tick(process_fd < 0);
             next_tick = now + SUPERVISION_TICK_NS;
+        } else if !shutting_down && advance_ready_launches(waiting, now) {
+            roster.clear();
+            resumed = true;
         }
-        pump_control(listener, supervision_due, roster);
+        pump_control(listener, supervision_due, resumed, roster);
         if action_id == 0 { collect_config_text(); }
-        if want_run { wait_control(listener, next_tick); }
+        if want_run { wait_control(listener, process_fd, next_tick, waiting); }
     }
     for i in peers.len { close_peer(i); }
     peers.clear();
