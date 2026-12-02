@@ -54,16 +54,16 @@ kpm shutdown
 kpm [--root DIR] [--server HOST:PORT] [--token TOKEN] [--json] [--async] COMMAND
 ```
 
-Put global options before the command. Use `--` before a child executable and its arguments in `add` and `update`.
+Put global options before the command or before a forwarded child executable. Use `--` in `add` and `update` to mark the start of the child command. Once the child executable is read, all remaining arguments are passed to it unchanged.
 
 | Global option | Behavior |
 | --- | --- |
 | `--root DIR` | Use this instance directory. Without the flag, kpm uses `KPM_ROOT`, then `$HOME/.kpm`, then `./.kpm` if `HOME` is unavailable. |
 | `--server HOST:PORT` | Contact an existing control endpoint, for example `127.0.0.1:10086` or `[::1]:10086`. Explicit server mode skips local daemon startup. |
 | `--token TOKEN` | Authenticate control requests when the daemon config sets a token. |
-| `--json` | Write daemon replies as JSON. Local commands such as `check` retain their text output. `list` and `logs` also accept `--json` after the command. |
+| `--json` | Write daemon replies as JSON. Local commands such as `check` retain their text output. Usage diagnostics go to stderr. |
 | `--async` | Return an operation ID for `start`, `stop`, `restart`, `remove`, or `ota`. Query the outcome with `operation ID`. |
-| `-h`, `--help` | Show the command summary. `kpm help` is also accepted. |
+| `-h`, `--help` | Show usage for the selected command. `kpm help import supervisor` shows help for a nested command. |
 | `--version` | Print the CLI version. `kpm version` is equivalent. |
 
 ### Commands
@@ -86,9 +86,10 @@ Put global options before the command. Use `--` before a child executable and it
 | `operation [ID]` | Query a specific operation or the most recent one. The result state is `pending`, `succeeded`, or `failed`. The daemon retains the last 32 completed results. |
 | `reload` | Reread `kpm.kcl` when idle. A live worker or pre-start hook can produce `busy`. Listener address changes require a daemon restart. |
 | `shutdown` | Stop the daemon and its workers in reverse dependency order. The default global deadline is 10 seconds. |
-| `import supervisor FILE [--dry-run] [--replace]` | Import supported Supervisor settings. `--dry-run` prints the proposed KCL and `--replace` updates existing named programs. |
+| `import supervisor FILE [--dry-run] [--replace]` | Import supported Supervisor settings. `--dry-run` prints the planned KCL without creating or modifying the instance directory. `--replace` updates matching programs. |
 | `ota URL` | Fetch an HTTPS artifact into `ROOT/run/ota.fetch`. The fetch is limited to 20 seconds and 64 MiB. The command stages the file for a separate installation step. |
-| `version`, `help` | Print the version or command summary. |
+| `version`, `help [COMMAND ...]` | Print the version or command help. |
+| `completion bash\|zsh\|fish` | Print the selected shell's completion script. |
 
 `start`, `stop`, `restart`, `logs`, and `info` accept a program name, a worker name, `@GROUP`, or `all`. Quote group targets, such as `'@edge'`. Without `--server`, `list`, `info`, `logs`, `status`, `start`, `stop`, `restart`, and a valid `ota` request start the daemon if necessary. Config edits use the running daemon when available and otherwise update the file under the same instance lock.
 

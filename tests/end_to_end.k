@@ -4,6 +4,7 @@ import std;
 import os;
 import net;
 import .assertions;
+import kpm_core;
 import kpm_core.shared.text;
 import kpm_core.infrastructure.posix.paths;
 import kpm_core.infrastructure.config.repository;
@@ -581,6 +582,53 @@ fn compile_helpers() -> bool {
     return true;
 }
 
+fn scene_cli_schema() {
+    new_root();
+    var ini: u8[>..] = [];
+    root_join("source file.ini", ini);
+    if !must(write_file(ini, "[program:preview]\ncommand=/bin/echo preview\n"), "write Supervisor input for CLI checks") { return; }
+    e2e_root.append("/missing instance");
+    if !must(run_lines("", false, "help\nimport\nsupervisor", 5000) == 0 && cli_err.len == 0 &&
+             kpm::contains_text(cli_out, "Usage: kpm import supervisor") &&
+             kpm::contains_text(cli_out, "--dry-run"), "nested help uses the CLI schema") { return; }
+    if !must(run_lines("", false, "update\n--help", 5000) == 0 &&
+             kpm::contains_text(cli_out, "--startsecs"), "update help includes shared edit options") { return; }
+    if !must(run_lines("", false, "version", 5000) == 0 && cli_out[..] == str("kpm ", kpm::VERSION, "\n"),
+             "version command emits the release version") { return; }
+    if !must(run_lines("", false, "remove\njob\n--casecade", 5000) == 2 && cli_out.len == 0 &&
+             kpm::contains_text(cli_err, "--cascade"), "unknown options return 2 and suggest their correct spelling") { return; }
+    if !must(run_lines("", false, "logs\njob\n--tail=extra", 5000) == 2 && cli_out.len == 0 &&
+             kpm::contains_text(cli_err, "signed integer"), "invalid numeric options return 2") { return; }
+    if !must(run_lines("", false, "--server\n127.0.0.1:65536\nstatus", 5000) == 2 &&
+             kpm::contains_text(cli_err, "bad --server port"), "invalid server ports return 2") { return; }
+    if !must(run_lines("", false, "add\n--env\nINVALID\n/bin/echo", 5000) == 2 &&
+             kpm::contains_text(cli_err, "KEY=VALUE"), "invalid environment options fail before initializing an instance") { return; }
+    if !must(run_lines("", false, str("import\nsupervisor\n--dry-run\n", ini), 5000) == 0 &&
+             kpm::contains_text(cli_out, "program \"preview\""), "dry-run renders the imported config") { return; }
+    if !must(!is_dir(e2e_root), "help, usage errors and dry-run leave the instance directory absent") { return; }
+    var argv: u8[>..] = [];
+    arg_add(argv, kpm_bin);
+    add_lines(argv, "__complete\nupdate\njob\n--start");
+    if !must(cli_finish(argv, 5000) == 0 && cli_out[..] == "--startsecs\n", "completion offers edit options after the program name") { return; }
+    new_root();
+    if !must(write_server(0, "", 0), "write test config for argument forwarding") { return; }
+    if !must(run_lines("", false, "add\n--name\n-job\n--no-autostart\n--autorestart\nFALSE\n--exitcodes\n-1,0\n/bin/echo\n--help", 10000) == 0,
+             "add accepts legacy policy spelling and forwards a child flag") { return; }
+    cli_argv(argv, "", false);
+    add_lines(argv, "update\n-job\n--startsecs=0\n--\n/bin/sh\n-c\nprintf '%s|%s|%s|%s\\n' \"$#\" \"$1\" \"$2\" \"$3\"\nsh\n--help");
+    arg_add(argv, "");
+    arg_add(argv, "--json");
+    if !must(cli_finish(argv, 5000) == 0, "update forwards empty arguments and tokens that resemble kpm options") { return; }
+    if !start_daemon() { return; }
+    if !must(run_lines("", false, "start\n-job", 10000) == 0, "start accepts an existing dash-prefixed program name") { return; }
+    var log: u8[>..] = [];
+    root_join("logs/-job.log", log);
+    if !must(wait_file(log, "3|--help||--json\n", 5000), "worker receives exact arguments from the CLI") { return; }
+    if !must(run_lines("", false, "ls\n--json", 5000) == 0 && kpm::contains_text(cli_out, "\"ok\":true"),
+             "ls preserves its trailing JSON option") { return; }
+    shutdown_daemon();
+}
+
 fn scene_port() {
     new_root();
     let st = run_lines("", false, "doctor", 10000);
@@ -602,11 +650,11 @@ fn scene_port() {
     if !start_daemon() { return; }
     let status = run_lines("", true, "status", 10000);
     let port_ok = kpm::contains_text(cli_out, "\"port\":10086");
-    let ver_ok = kpm::contains_text(cli_out, "0.1.0");
+    let ver_ok = kpm::contains_text(cli_out, kpm::VERSION);
     let ok_ok = kpm::contains_text(cli_out, "\"ok\":true");
     if !must(status == 0 && ok_ok, "status ok on port 10086") { return; }
     if !must(port_ok, "status port is 10086") { return; }
-    if !must(ver_ok, "status version is 0.1.0") { return; }
+    if !must(ver_ok, "status matches the build version") { return; }
     let second = run_lines("", false, "daemon", 10000);
     let already = kpm::contains_text(cli_err, "already running") || kpm::contains_text(cli_out, "already running");
     if !must(second != 0, "second daemon fails") { return; }
@@ -673,7 +721,7 @@ fn scene_token() {
     let wrong_text = kpm::contains_text(cli_out, "unauthorized") || kpm::contains_text(cli_err, "unauthorized");
     if !must(wrong != 0 && wrong_text, "wrong token is unauthorized") { return; }
     let status = run_lines(e2e_token, true, "status", 10000);
-    if !must(status == 0 && kpm::contains_text(cli_out, "\"ok\":true") && kpm::contains_text(cli_out, "0.1.0"), "status with the token") { return; }
+    if !must(status == 0 && kpm::contains_text(cli_out, "\"ok\":true") && kpm::contains_text(cli_out, kpm::VERSION), "status with the token") { return; }
     let doctor = run_lines("", false, "doctor", 10000);
     let running = kpm::contains_text(cli_out, "daemon: running");
     let set = kpm::contains_text(cli_out, "token: set");
@@ -1849,6 +1897,7 @@ fn scene_sweep() {
 
 fn check_e2e() {
     if !build_kpm() { return; }
+    scene_cli_schema();
     scene_port();
     scene_offline();
     scene_token();
