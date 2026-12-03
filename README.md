@@ -2,6 +2,8 @@
 
 English · [简体中文](README.zh-CN.md)
 
+[<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-light.svg" alt="Written in K (.k)" height="28"></picture>](https://github.com/kense-labs/klang)
+
 kpm is a process supervisor for macOS and Linux, written in [K](https://github.com/kense-labs/klang). It runs dependency-ordered services and scheduled jobs, restarts failed workers, and exposes per-worker logs and process status.
 
 [Install](#install) · [Quick start](#quick-start) · [Use cases](#use-cases) · [Performance](#performance) · [CLI reference](#cli-reference) · [Development](#development-and-tests)
@@ -134,56 +136,55 @@ The standalone installer downloads a kpm release bundle and skips compilation on
 
 ### Startup and supervision
 
-All timings below come from the same Apple M6 running macOS 27.2.1. The baseline is the previous `main` commit `1ae5ff0`, built with K v0.2.2. The candidate is the exact macOS arm64 binary shipped in kpm v0.2.2. The host had ordinary background activity. Each startup median is from five fresh daemon runs per build, alternating the two builds.
+The timings come from one Apple M6 running macOS 27.2.1, using the macOS arm64 binary shipped in kpm v0.2.2. Each startup median is from five fresh daemon runs per layout.
 
-| 100-worker layout | Previous `main` | v0.2.2 |
-| --- | ---: | ---: |
-| 100 independent programs | 1,129.06 ms | 213.43 ms |
-| 4 programs with 25 replicas each | 237.63 ms | 228.96 ms |
-| 100-program dependency chain | 2,134.96 ms | 1,346.23 ms |
-| 1 prerequisite with 99 dependents | 2,132.55 ms | 1,256.91 ms |
+| 100-worker layout | v0.2.2 median ready time |
+| --- | ---: |
+| 100 independent programs | 213.43 ms |
+| 4 programs with 25 replicas each | 228.96 ms |
+| 100-program dependency chain | 1,346.23 ms |
+| 1 prerequisite with 99 dependents | 1,256.91 ms |
 
-The dependency cases give the root a one-second `startsecs` delay. The two builds' sample ranges overlap for the 4-program layout. Separate traces put configuration, worker setup and planning within the first 6 ms for both builds. For 100 independent programs, the median interval between consecutive spawns fell from 11.23 ms to 1.43 ms. Autostart can have up to 24 launch or pre-start confirmations pending. A dependent still waits for all instances of each prerequisite to be ready. Manual `start` and `restart` keep their fail-fast behavior.
+The dependency layouts give the root a one-second `startsecs` delay. Autostart allows up to 24 pending launch or `pre_start` confirmations. A dependent waits for all instances of each prerequisite to be ready. Manual `start` and `restart` return on the first failure.
 
 At each scale, the daemon spent 8 seconds idle and then received 200 scheduled full-roster requests per second for 8 seconds. CPU is a percentage of one core. P95 includes decoding and validating completed replies.
 
-| Workers | Idle CPU, previous → v0.2.2 | Decoded roster P95 | Completed requests out of 1,600 |
+| Workers | Idle daemon CPU | Decoded roster P95 | Completed requests |
 | ---: | ---: | ---: | ---: |
-| 100 | 7.62% → 0.25% | 2.65 → 1.14 ms | 1,600 → 1,600 |
-| 400 | 16.23% → 1.00% | 5.39 → 3.61 ms | 1,600 → 1,600 |
-| 1,000 | 64.46% → 2.62% | 124.60 → 5.51 ms | 1,580 → 1,600 |
+| 100 | 0.25% | 1.14 ms | 1,600 / 1,600 |
+| 400 | 1.00% | 3.61 ms | 1,600 / 1,600 |
+| 1,000 | 2.62% | 5.51 ms | 1,600 / 1,600 |
 
-At 1,000 workers, scheduled-to-response P99 went from 1,101.72 ms to 15.04 ms. macOS used one extra queue descriptor. Linux additionally holds a pidfd for each tracked process while events are enabled. Scheduling and deadlines still use a periodic maintenance tick.
+At 1,000 workers, scheduled-to-response P99 was 15.04 ms. macOS uses one queue descriptor for process events. Linux additionally holds a pidfd for each tracked process while events are enabled.
 
 ### Logging under pressure
 
-Over four six-second trials per build, ten writers offered 0.1, 2 and 10 MB/s, plus a 2 → 20 → 2 MB/s burst. The harness captured every emitted record while following file rotations. Both builds served 1,200 roster requests per trial and returned an exact 900 kB log reply to a slow reader. At 10 MB/s, decoded roster P95 went from 2.87 to 1.65 ms and daemon CPU rose from 18.49% to 35.33% of one core. These single short windows measure the latency and CPU tradeoff at those rates.
+In four six-second trials with ten writers, the offered rates were 0.1, 2 and 10 MB/s, plus a 2 → 20 → 2 MB/s burst. The harness captured all emitted records by following file rotations. kpm served all 1,200 roster requests per trial and returned an exact 900 kB log reply to a slow reader. In the 10 MB/s trial, decoded roster P95 was 1.65 ms and daemon CPU was 35.33% of one core.
 
 ### Soak comparison with OxMgr
 
-Each build ran for 900 seconds in sequence with 100 workers. Ten wrote about 200 bytes every 20 ms. Twenty clients each requested a full roster ten times per second over loopback. The harness injected one worker failure every 30 seconds. Each build recovered all 29 failures, served about 180,000 valid replies with zero request errors, preserved contiguous retained log records, and shut down with zero surviving child processes. CPU and RSS cover the daemon alone. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+Each version ran for 900 seconds in sequence with 100 workers. Ten wrote about 200 bytes every 20 ms. Twenty clients each requested a full roster ten times per second over loopback. The harness injected one worker failure every 30 seconds. Each run recovered all 29 failures, served 180,001 valid replies with zero request errors, preserved contiguous retained log records, and shut down with zero surviving child processes. CPU and RSS cover the daemon alone. [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
 
-| Metric | kpm `1ae5ff0` | kpm v0.2.2 | OxMgr v0.6.0 |
-| --- | ---: | ---: | ---: |
-| All workers ready | 1.334 s | 0.218 s | 0.386 s |
-| Full-roster wire P95 | 2.03 ms | 0.79 ms | 1.28 ms |
-| Full-roster decoded and validated P95 | 2.38 ms | 1.57 ms | 1.90 ms |
-| Daemon CPU, percentage of one core | 6.39% | 6.26% | 8.81% |
-| Median daemon RSS | 3,856 KiB | 6,592 KiB | 19,920 KiB |
-| Median injected-failure recovery | 59.18 ms | 43.14 ms | 21.53 ms |
-| Graceful shutdown | 1.221 s | 0.066 s | 20.256 s |
+| Metric | kpm v0.2.2 | OxMgr v0.6.0 |
+| --- | ---: | ---: |
+| All workers ready | 0.218 s | 0.386 s |
+| Full-roster wire P95 | 0.79 ms | 1.28 ms |
+| Full-roster decoded and validated P95 | 1.57 ms | 1.90 ms |
+| Daemon CPU, percentage of one core | 6.26% | 8.81% |
+| Median daemon RSS | 6,592 KiB | 19,920 KiB |
+| Median injected-failure recovery | 43.14 ms | 21.53 ms |
+| Graceful shutdown | 0.066 s | 20.256 s |
 
-Native roster responses expose different fields. Median payloads were 21,638 bytes, 21,642 bytes, and 147,778 bytes in table order. The workloads retain each manager's log policy. kpm rotates during writes, and OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
+Native roster responses expose different fields. Median payloads were 21,642 bytes and 147,778 bytes in table order. kpm rotates logs during writes, and OxMgr v0.6.0 checks log size before spawning a worker. [OxMgr log rotation source](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
-Run the harness from the checkout with unpacked binaries and their helpers. Use Python 3.8 or later and keep `RUST_LOG` unset. The macOS measurements also use `ps` and `lsof`. The archive contains run parameters, binary digests, startup traces and individual measurements. [Benchmark results](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
+Run the harness from the checkout with unpacked binaries and their helpers. Use Python 3.8 or later and keep `RUST_LOG` unset. The macOS measurements also use `ps` and `lsof`. [Published raw benchmark archive](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
 
 ```sh
-python3 tests/benchmark_lifecycle.py /path/to/baseline/kpm startup \
-  --against /path/to/v0.2.2/kpm --repeat 5
-python3 tests/compare_oxmgr.py --kpm /path/to/baseline/kpm \
-  --candidate /path/to/v0.2.2/kpm --oxmgr /path/to/oxmgr \
-  --order kpm,candidate,oxmgr --seconds 900 --workers 100 --writers 10 \
-  --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
+python3 tests/benchmark_lifecycle.py /path/to/v0.2.2/kpm startup \
+  --repeat 5 --output startup.json
+python3 tests/compare_oxmgr.py --kpm /path/to/v0.2.2/kpm \
+  --oxmgr /path/to/oxmgr --order kpm,oxmgr --seconds 900 --workers 100 \
+  --writers 10 --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
   --shutdown-timeout 45 --progress-every 60 --output soak.json
 ```
 
