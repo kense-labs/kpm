@@ -2,6 +2,8 @@
 
 [English](README.md) · 简体中文
 
+[<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-light.svg" alt="使用 K 语言编写（.k）" height="28"></picture>](https://github.com/kense-labs/klang)
+
 kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux 进程管理器。它能按依赖顺序启动服务、运行定时任务、重启异常退出的进程，并提供实例状态和日志。
 
 [安装](#安装) · [快速开始](#快速开始) · [使用案例](#使用案例) · [性能数据](#性能数据) · [CLI 操作手册](#cli-操作手册) · [开发与测试](#开发与测试)
@@ -134,56 +136,55 @@ INI
 
 ### 启动与进程监督
 
-所有性能数据来自同一台运行 macOS 27.2.1 的 Apple M6，宿主有日常后台活动。基线是用 K v0.2.2 构建的上一个 `main` 提交 `1ae5ff0`，候选就是 kpm v0.2.2 的 macOS arm64 发行二进制。每种布局交错运行两个版本，每版启动新守护进程 5 次，取就绪时间中位数。
+性能测试在同一台运行 macOS 27.2.1 的 Apple M6 上进行。kpm 使用 v0.2.2 的 macOS arm64 发行二进制。每种布局启动新守护进程 5 次，取就绪时间中位数。
 
-| 100 实例布局 | 上一个 `main` | v0.2.2 |
-| --- | ---: | ---: |
-| 100 个独立程序 | 1,129.06 ms | 213.43 ms |
-| 4 个程序，各 25 个实例 | 237.63 ms | 228.96 ms |
-| 100 个程序组成依赖链 | 2,134.96 ms | 1,346.23 ms |
-| 99 个程序依赖同一个前置程序 | 2,132.55 ms | 1,256.91 ms |
+| 100 实例布局 | v0.2.2 就绪时间中位数 |
+| --- | ---: |
+| 100 个独立程序 | 213.43 ms |
+| 4 个程序，各 25 个实例 | 228.96 ms |
+| 100 个程序组成依赖链 | 1,346.23 ms |
+| 99 个程序依赖同一个前置程序 | 1,256.91 ms |
 
-依赖用例为前置程序设定了 1 秒 `startsecs`。4 程序布局的两组样本范围重叠。单独追踪显示，两版解析配置、建立实例表和生成计划都在前 6 毫秒内完成。100 个独立程序的相邻派发间隔中位数从 11.23 毫秒降至 1.43 毫秒。自动启动最多允许 24 个待确认的启动或 pre-start hook。依赖方仍须等每个前置程序的全部实例就绪。手动 `start` 和 `restart` 保留遇到首个失败便返回的行为。
+依赖用例为最上游的程序设定了 1 秒 `startsecs`。自动启动最多允许 24 个尚未确认的启动或 `pre_start` 钩子。依赖方须等前置程序的全部实例就绪。手动 `start` 和 `restart` 遇到首个失败便返回。
 
 每种规模先测 8 秒空闲，再按每秒 200 次完整列表请求测 8 秒。CPU 按单核计，P95 包含已完成响应的解码和校验时间。
 
-| 实例数 | 空闲 CPU，旧版 → v0.2.2 | 列表解码 P95 | 1,600 次请求中的完成数 |
+| 实例数 | 空闲 CPU | 列表解码 P95 | 完成请求 |
 | ---: | ---: | ---: | ---: |
-| 100 | 7.62% → 0.25% | 2.65 → 1.14 ms | 1,600 → 1,600 |
-| 400 | 16.23% → 1.00% | 5.39 → 3.61 ms | 1,600 → 1,600 |
-| 1,000 | 64.46% → 2.62% | 124.60 → 5.51 ms | 1,580 → 1,600 |
+| 100 | 0.25% | 1.14 ms | 1,600 / 1,600 |
+| 400 | 1.00% | 3.61 ms | 1,600 / 1,600 |
+| 1,000 | 2.62% | 5.51 ms | 1,600 / 1,600 |
 
-1,000 实例时，从计划发出到收到响应的 P99 从 1,101.72 毫秒降至 15.04 毫秒。macOS 多占用一个队列描述符。Linux 启用事件时还为每个被跟踪的进程持有一个 pidfd。调度和截止时间仍由周期性的维护循环处理。
+1,000 实例时，从计划发出请求到收到响应的 P99 为 15.04 毫秒。macOS 为进程事件队列使用一个描述符。Linux 启用事件时还为每个被跟踪的进程持有一个 pidfd。
 
 ### 日志压力
 
-每版各跑四轮，每轮 6 秒。10 个写入者分别产生每秒 0.1、2、10 MB 的日志，以及每秒 2 → 20 → 2 MB 的突发流量。测试程序跟随文件轮转，捕获了两版写入的全部记录。两版每轮都完成 1,200 次列表查询，并向慢读客户端完整返回 900 kB 的日志回复。10 MB/s 时，列表解码 P95 从 2.87 毫秒降至 1.65 毫秒，守护进程 CPU 从单核的 18.49% 升至 35.33%。这些数据描述本次短测中的延迟和 CPU 取舍。
+四轮独立测试每轮 6 秒，10 个写入者分别产生每秒 0.1、2、10 MB 的日志，以及每秒 2 → 20 → 2 MB 的突发流量。测试程序跟随文件轮转，捕获了全部写入记录。每轮都完成 1,200 次列表查询，并向慢读客户端完整返回 900 kB 的日志回复。在每秒 10 MB 的测试中，列表解码 P95 为 1.65 毫秒，守护进程 CPU 占单核的 35.33%。
 
 ### 与 OxMgr 的浸泡对照
 
-三个构建依次各跑 900 秒，均管理 100 个实例。其中 10 个实例约每 20 毫秒写入 200 字节，20 个客户端分别每秒在本地回环地址请求 10 次完整列表，每 30 秒注入一次进程退出。每轮均恢复全部 29 次故障，返回约 18 万条有效响应，请求错误为零，保留的日志序号连续，正常关停后无残留子进程。CPU 和 RSS 只统计守护进程。 [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
+两个版本依次各跑 900 秒，均管理 100 个实例。其中 10 个实例约每 20 毫秒写入 200 字节，20 个客户端分别每秒在本地回环地址请求 10 次完整列表，每 30 秒注入一次进程退出。每轮均恢复全部 29 次故障，返回 180,001 条有效响应，请求错误为零，保留的日志序号连续，正常关停后无残留子进程。CPU 和 RSS 只统计守护进程。 [OxMgr v0.6.0](https://github.com/Vladimir-Urik/OxMgr/releases/tag/v0.6.0)
 
-| 指标 | kpm `1ae5ff0` | kpm v0.2.2 | OxMgr v0.6.0 |
-| --- | ---: | ---: | ---: |
-| 全部实例就绪 | 1.334 s | 0.218 s | 0.386 s |
-| 完整列表报文 P95 | 2.03 ms | 0.79 ms | 1.28 ms |
-| 完整列表含解码和校验 P95 | 2.38 ms | 1.57 ms | 1.90 ms |
-| 守护进程 CPU，占单核比例 | 6.39% | 6.26% | 8.81% |
-| 守护进程 RSS 中位数 | 3,856 KiB | 6,592 KiB | 19,920 KiB |
-| 注入故障恢复中位数 | 59.18 ms | 43.14 ms | 21.53 ms |
-| 正常关停 | 1.221 s | 0.066 s | 20.256 s |
+| 指标 | kpm v0.2.2 | OxMgr v0.6.0 |
+| --- | ---: | ---: |
+| 全部实例就绪 | 0.218 s | 0.386 s |
+| 完整列表报文 P95 | 0.79 ms | 1.28 ms |
+| 完整列表含解码和校验 P95 | 1.57 ms | 1.90 ms |
+| 守护进程 CPU，占单核比例 | 6.26% | 8.81% |
+| 守护进程 RSS 中位数 | 6,592 KiB | 19,920 KiB |
+| 注入故障恢复中位数 | 43.14 ms | 21.53 ms |
+| 正常关停 | 0.066 s | 20.256 s |
 
-原生列表响应的字段不同，报文大小中位数按表格顺序为 21,638、21,642 和 147,778 字节。测试沿用各自的日志策略。kpm 在写入时轮转，OxMgr v0.6.0 在启动实例前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
+原生列表响应的字段不同，报文大小中位数按表格顺序为 21,642 和 147,778 字节。测试沿用各自的日志策略。kpm 在写入时轮转，OxMgr v0.6.0 在启动实例前检查日志大小。 [OxMgr 日志轮转源码](https://github.com/Vladimir-Urik/OxMgr/blob/v0.6.0/src/logging.rs)
 
-在源码目录用 Python 3.8 或更高版本运行，两个辅助程序与解包后的 kpm 放在同一目录。保持 `RUST_LOG` 未设置。macOS 测量还用到 `ps` 和 `lsof`。归档包含运行参数、二进制摘要、启动追踪和各轮原始测量数据。 [基准数据](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
+在源码目录用 Python 3.8 或更高版本运行，两个辅助程序与解包后的 kpm 放在同一目录。保持 `RUST_LOG` 未设置。macOS 测量还用到 `ps` 和 `lsof`。 [已发布的原始基准归档](https://github.com/kense-labs/kpm/releases/download/v0.2.2/kpm-v0.2.2-benchmark-results.tar.gz)
 
 ```sh
-python3 tests/benchmark_lifecycle.py /path/to/baseline/kpm startup \
-  --against /path/to/v0.2.2/kpm --repeat 5
-python3 tests/compare_oxmgr.py --kpm /path/to/baseline/kpm \
-  --candidate /path/to/v0.2.2/kpm --oxmgr /path/to/oxmgr \
-  --order kpm,candidate,oxmgr --seconds 900 --workers 100 --writers 10 \
-  --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
+python3 tests/benchmark_lifecycle.py /path/to/v0.2.2/kpm startup \
+  --repeat 5 --output startup.json
+python3 tests/compare_oxmgr.py --kpm /path/to/v0.2.2/kpm \
+  --oxmgr /path/to/oxmgr --order kpm,oxmgr --seconds 900 --workers 100 \
+  --writers 10 --clients 20 --hz 10 --crash-every 30 --restart-delay 0 \
   --shutdown-timeout 45 --progress-every 60 --output soak.json
 ```
 

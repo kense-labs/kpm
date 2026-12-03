@@ -1,0 +1,3 @@
+# Linguist currently assigns .k to KCL and KFramework. Exclude K sources
+# from language statistics until Linguist registers the K language.
+*.k linguist-detectable=false
