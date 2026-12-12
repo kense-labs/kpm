@@ -25,7 +25,8 @@ typedef struct {
     int64_t len;
 } sl_i64;
 
-static int copy_path(sl_u8 from, char out[PATH_MAX]) {
+/* Caller provides at least from.len + 1 bytes for valid paths. */
+static int copy_path(sl_u8 from, char *out) {
     if (from.len <= 0 || from.len >= PATH_MAX ||
         memchr(from.data, 0, (size_t)from.len)) return 0;
     memcpy(out, from.data, (size_t)from.len);
@@ -356,9 +357,20 @@ struct log_write {
     struct log_write *next;
     size_t length;
     size_t cost;
-    char path[PATH_MAX];
+    /* Payload followed by the NUL-terminated path in one allocation. */
     uint8_t data[];
 };
+
+static size_t log_allocation(size_t queued, int64_t path_len, int64_t length) {
+    const size_t limit = 4 * 1024 * 1024;
+    if (path_len <= 0 || path_len >= PATH_MAX || length <= 0 || length > 65536) return 0;
+    size_t cost = sizeof(struct log_write) + (size_t)length + (size_t)path_len + 1;
+    return queued <= limit && cost <= limit - queued ? cost : 0;
+}
+
+static char *log_path(struct log_write *job) {
+    return (char *)(job->data + job->length);
+}
 
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t log_rotation = PTHREAD_MUTEX_INITIALIZER;
@@ -382,18 +394,19 @@ int64_t kpm_log_snapshot(sl_u8 path) {
 }
 
 static int write_process_log(struct log_write *job) {
+    const char *path = log_path(job);
     int flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
-    int fd = open(job->path, flags | O_CREAT, 0600);
+    int fd = open(path, flags | O_CREAT, 0600);
     if (fd < 0) return 0;
     int64_t size = kpm_file_size(fd);
     if (size < 0) { close(fd); return 0; }
     if (size >= 1048576) {
         close(fd);
         char rotated[PATH_MAX];
-        int n = snprintf(rotated, sizeof(rotated), "%s.1", job->path);
+        int n = snprintf(rotated, sizeof(rotated), "%s.1", path);
         if (n < 0 || (size_t)n >= sizeof(rotated)) return 0;
         pthread_mutex_lock(&log_rotation);
-        fd = rename(job->path, rotated) == 0 ? open(job->path, flags | O_CREAT, 0600) : -1;
+        fd = rename(path, rotated) == 0 ? open(path, flags | O_CREAT, 0600) : -1;
         pthread_mutex_unlock(&log_rotation);
         if (fd < 0) return 0;
         if (kpm_file_size(fd) < 0) { close(fd); return 0; }
@@ -426,14 +439,15 @@ static void *log_worker(void *unused) {
 }
 
 uint8_t kpm_log_enqueue(sl_u8 path, sl_u8 bytes) {
-    const size_t limit = 4 * 1024 * 1024;
     if (bytes.len <= 0 || bytes.len > 65536) return 0;
     if (path.len == 9 && memcmp(path.data, "/dev/null", 9) == 0) return 1;
-    size_t cost = sizeof(struct log_write) + (size_t)bytes.len;
     pthread_mutex_lock(&log_mutex);
-    if (log_queued + cost > limit) goto reject;
+    size_t cost = log_allocation(log_queued, path.len, bytes.len);
+    if (!cost) goto reject;
     struct log_write *job = malloc(cost);
-    if (!job || !copy_path(path, job->path)) {
+    if (!job) goto reject;
+    job->length = (size_t)bytes.len;
+    if (!copy_path(path, log_path(job))) {
         free(job);
         goto reject;
     }
@@ -447,7 +461,6 @@ uint8_t kpm_log_enqueue(sl_u8 path, sl_u8 bytes) {
         log_worker_started = 1;
     }
     job->next = NULL;
-    job->length = (size_t)bytes.len;
     job->cost = cost;
     memcpy(job->data, bytes.data, job->length);
     if (log_tail) log_tail->next = job;
