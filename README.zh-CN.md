@@ -1,14 +1,16 @@
 # kpm
 
-[English](README.md) · 简体中文
+[English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
 
 [<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-light.svg" alt="使用 K 语言编写（.k）" height="28"></picture>](https://github.com/kense-labs/klang)
 
 kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux 进程管理器。它能按依赖顺序启动服务、运行定时任务、重启异常退出的进程，并提供实例状态和日志。
 
-[安装](#安装) · [快速开始](#快速开始) · [使用案例](#使用案例) · [性能数据](#性能数据) · [CLI 操作手册](#cli-操作手册) · [开发与测试](#开发与测试)
+[安装](#安装) · [快速开始](#快速开始) · [使用案例](#使用案例) · [性能数据](#性能数据) · [CLI 操作手册](#cli-操作手册) · [开发与测试](#开发与测试) · [配置与运维](#配置与运维) · [故障排查](#故障排查) · [形式化验证](#日志队列验证)
 
 ## 安装
+
+### 安装 v0.2.2 发行版
 
 在任意目录复制执行下面的命令。安装脚本下载成功后才会运行。
 
@@ -32,34 +34,44 @@ kpm version
 
 默认安装到 `~/.local`。如需指定位置，在最后一条 `sh` 命令后加上 `--prefix DIR`。服务器支持字节范围请求时，安装器可以续传归档。通过 SHA-256 校验且 kpm 和两个辅助程序全部就绪后，才会切换 `PREFIX/bin/kpm`。之前的安装保留在 `PREFIX/libexec/kpm`。
 
-Intel macOS 或在独立安装时指定 `KPM_K`，会从固定版本的源码构建，需要 Git 和 C 编译器。在源码仓库中运行脚本会构建当前源码。构建默认下载固定的 K v0.2.2，也可以通过 `KPM_K` 指定本地兼容的编译器。
-
 发行包在 macOS 使用 kqueue，在 Linux 上使用 epoll 和守护进程可用的 pidfd。`kpm --json status` 中的 `process_events` 表示当前事件后端是否启用，`log_queue_high_water_bytes` 表示日志队列占用的峰值字节数，`log_queue_rejected_bytes` 表示队列累计拒收的日志内容字节数。用原版 K 编译器构建时采用周期性进程轮询。发行包也可在启动守护进程前设置 `KPM_PROCESS_POLL=1` 强制轮询。运行时补丁归档包含固定的 K 提交、许可证和重建方法。 [K 进程事件源码](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
+### 构建 main 分支的当前版本
+
+要试用下文介绍的日志队列优化，请从仓库源码构建。上方独立安装脚本使用固定发行版。在 Intel Mac 上或显式设置 `KPM_K` 时，独立脚本会编译固定发行版的源码。源码构建需要 Git 和 C 编译器。默认会下载 K v0.2.2，也可以设置 `KPM_K` 指向兼容的本地编译器。
+
 ```sh
-# 在源码目录内使用现有 K 编译器构建。
-KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
+git clone --branch main https://github.com/kense-labs/kpm.git
+cd kpm
+./install.sh --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+kpm version
 ```
 
 ## 快速开始
 
-用临时目录创建独立实例，由操作系统分配空闲的控制端口。
+复制下面的命令即可启动独立的临时实例。子 Shell 会保留当前终端的实例设置，由系统分配空闲端口，示例结束时自动关闭临时实例。
 
 ```sh
-export KPM_ROOT="$(mktemp -d /tmp/kpm-demo.XXXXXX)"
-printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+(
+  set -e
+  KPM_ROOT=$(mktemp -d /tmp/kpm-demo.XXXXXX)
+  export KPM_ROOT
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$KPM_ROOT"' 0
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
 
-kpm add --name demo --no-autostart --startsecs 0 -- \
-  /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
-kpm check
-kpm start demo
-kpm list
-kpm logs demo --tail 20
-kpm --json info demo
-kpm shutdown
+  kpm add --name demo --no-autostart --startsecs 0 -- \
+    /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
+  kpm check
+  kpm start demo
+  kpm list
+  kpm logs demo --tail 20
+  kpm --json info demo
+  kpm --json status
+)
 ```
 
-`start` 会在需要时启动本地后台 daemon。daemon 自身的输出位于 `$KPM_ROOT/run/daemon.log`，示例进程的输出位于 `$KPM_ROOT/logs/demo.log`。
+进程列表中应显示 `RUNNING`，日志中应出现 `hello-kpm`。首次启动时，kpm 会按需启动后台守护进程。如需保留现场，请去掉 `trap` 行并在子 Shell 内打印 `$KPM_ROOT`。后续操作（包括 `kpm shutdown`）都要指定该实例目录。
 
 ## 使用案例
 
@@ -160,6 +172,12 @@ INI
 ### 日志压力
 
 四轮独立测试每轮 6 秒，10 个写入者分别产生每秒 0.1、2、10 MB 的日志，以及每秒 2 → 20 → 2 MB 的突发流量。测试程序跟随文件轮转，捕获了全部写入记录。每轮都完成 1,200 次列表查询，并向慢读客户端完整返回 900 kB 的日志回复。在每秒 10 MB 的测试中，列表解码 P95 为 1.65 毫秒，守护进程 CPU 占单核的 35.33%。
+
+### main 分支的日志内存分配
+
+每条日志在内容之后紧接着存放实际路径。在 macOS arm64 上，128 字节内容加 64 字节路径的单次分配量从 1,176 字节降至 217 字节，减少 81.5%。这个比例仅适用于该示例，实际节省量取决于路径长度和平台。
+
+另一次 30 秒负载测试使用 100 个工作进程和 20 个状态客户端，共采集 5,797 个样本。状态查询 P95 为 1.65 毫秒，监督循环 P99 为 20 毫秒，RSS 增长 32 KiB。文件描述符数量在测试前后均为 206，日志磁盘错误为零。详见[回归测试](tests/log_queue.c)和[负载测试](tests/load.py)。
 
 ### 与 OxMgr 的浸泡对照
 
@@ -328,6 +346,17 @@ kpm --root /path/to/instance list
 
 排查问题时先运行 `doctor`，再查看 `run/daemon.log` 和 `--json info TARGET`。若 `reload` 返回 `busy`，请先停止实例。若监听失败，检查配置中的地址和端口，或为独立实例设置 `port = 0`。
 
+## 故障排查
+
+先确认当前终端的 `KPM_ROOT` 指向需要排查的实例。
+
+| 现象 | 建议操作 |
+| --- | --- |
+| CLI 找不到守护进程 | 运行 `kpm doctor`，查看 `$KPM_ROOT/run/daemon.log`。 |
+| 工作进程反复进入 `BACKOFF` 或停在 `FATAL` | 运行 `kpm info NAME` 和 `kpm logs NAME --tail 50`，检查启动命令、依赖和退出码。 |
+| 磁盘日志不完整 | 对比两次 `kpm --json status` 的输出。`log_queue_rejected_bytes` 增长表示有日志内容被拒收，`log_disk_errors` 增长表示写入失败。检查磁盘空间和写入权限。 |
+| 已保存的配置没有生效 | 先运行 `kpm check`，再选择可中断服务的时间执行 `kpm restart NAME`。 |
+
 ## 开发与测试
 
 ### 项目结构
@@ -370,8 +399,17 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 
 ## 日志队列验证
 
-排队中和正在写入的日志共用 4 MiB 分配预算。每条日志按头部、内容、实际路径和路径终止符的总长度分配内存。运行 `python3 verification/verify.py` 可检查队列模型和分配计算。工具依赖、验证边界和回归测试见[验证报告](verification/README.md)。
+排队中和正在写入的日志共用 4 MiB 预算。每条日志按头部、内容、实际路径和终止符的总长度分配内存。请在保留 Git 历史的仓库根目录运行已冻结的检查。
+
+```sh
+python3 verification/verify.py
+```
+
+- **TLC** 检查队列容量、额度记账、先进先出顺序和处理计数。两个有限模型分别覆盖 203 和 2,922 个不同状态。
+- **CBMC** 在 LP64 布局下分别使用 1,024 和 4,096 两种 `PATH_MAX` 上限，验证分配函数的全部 64 位输入范围。两次检查均达到全部 9 个覆盖目标。
+
+验证范围限于日志队列模型和分配计算，未覆盖磁盘持久性或线程调度公平性。工具依赖和验证边界见[验证报告](verification/README.md)，也可直接查看[运行记录](verification/results.txt)和[模型源码](specs/tla/Queue.tla)。
 
 ## 许可证
 
-[MIT](LICENSE)。
+kpm 采用 [MIT 许可证](LICENSE)。仓库保留了 [Cordis](vendor/cordis/LICENSE) 和 [K](vendor/klang/LICENSE) 的原始授权声明，以及 [Apache 许可证文本](vendor/klang/LICENSE-APACHE)。

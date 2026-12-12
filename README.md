@@ -1,14 +1,16 @@
 # kpm
 
-English · [简体中文](README.zh-CN.md)
+English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
 [<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-light.svg" alt="Written in K (.k)" height="28"></picture>](https://github.com/kense-labs/klang)
 
 kpm is a process supervisor for macOS and Linux, written in [K](https://github.com/kense-labs/klang). It runs dependency-ordered services and scheduled jobs, restarts failed workers, and exposes per-worker logs and process status.
 
-[Install](#install) · [Quick start](#quick-start) · [Use cases](#use-cases) · [Performance](#performance) · [CLI reference](#cli-reference) · [Development](#development-and-tests)
+[Install](#install) · [Quick start](#quick-start) · [Use cases](#use-cases) · [Performance](#performance) · [CLI reference](#cli-reference) · [Development](#development-and-tests) · [Operations](#configuration-and-operations) · [Troubleshooting](#troubleshooting) · [Verification](#log-queue-verification)
 
 ## Install
+
+### Install the v0.2.2 release
 
 Run this block from any directory. It downloads the installer before executing it, so a failed script download stops the command.
 
@@ -32,34 +34,44 @@ kpm version
 
 The default prefix is `~/.local`. To change it, append `--prefix DIR` to the final `sh` command. The installer resumes interrupted archive downloads when the server supports byte ranges, verifies SHA-256, and switches `PREFIX/bin/kpm` only after kpm and both helpers are ready. It keeps previous bundles under `PREFIX/libexec/kpm`.
 
-Intel macOS and standalone installs with `KPM_K` build from the pinned source release and need Git and a C compiler. A checkout builds its own source. Builds use the pinned K v0.2.2 compiler download unless you supply a compatible local compiler with `KPM_K`.
-
 The bundles use kqueue on macOS and epoll with pidfd on Linux when available to the daemon. `kpm --json status` reports the active backend in `process_events`, the log queue allocation high-water mark in `log_queue_high_water_bytes`, and the total rejected log payload bytes in `log_queue_rejected_bytes`. Source builds with the stock K compiler use periodic process polling. To force that mode in a bundled build, set `KPM_PROCESS_POLL=1` before launching the daemon. The runtime patch archive includes the pinned K commit, license notices and build instructions. [K process events source](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
+### Build the current main branch
+
+Use a checkout to try the compact log queue described below. The standalone installer above selects the pinned release. On Intel macOS or with an explicit `KPM_K`, the standalone installer builds the pinned source release. Source builds need Git and a C compiler. The build downloads K v0.2.2 unless you set `KPM_K` to a compatible local compiler.
+
 ```sh
-# Build a checkout with an existing K compiler.
-KPM_K=/path/to/k ./install.sh --prefix "$HOME/.local"
+git clone --branch main https://github.com/kense-labs/kpm.git
+cd kpm
+./install.sh --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+kpm version
 ```
 
 ## Quick start
 
-This uses a private instance root and asks the OS for a free control port.
+Run this example in a subshell to keep your current instance settings. It creates a temporary instance, lets the OS choose a port, and shuts down the demo on exit.
 
 ```sh
-export KPM_ROOT="$(mktemp -d /tmp/kpm-demo.XXXXXX)"
-printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
+(
+  set -e
+  KPM_ROOT=$(mktemp -d /tmp/kpm-demo.XXXXXX)
+  export KPM_ROOT
+  trap 'kpm shutdown >/dev/null 2>&1 || :; rm -rf "$KPM_ROOT"' 0
+  printf 'server { port = 0 }\n' > "$KPM_ROOT/kpm.kcl"
 
-kpm add --name demo --no-autostart --startsecs 0 -- \
-  /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
-kpm check
-kpm start demo
-kpm list
-kpm logs demo --tail 20
-kpm --json info demo
-kpm shutdown
+  kpm add --name demo --no-autostart --startsecs 0 -- \
+    /bin/sh -c 'echo hello-kpm; exec /bin/sleep 300'
+  kpm check
+  kpm start demo
+  kpm list
+  kpm logs demo --tail 20
+  kpm --json info demo
+  kpm --json status
+)
 ```
 
-`start` starts a local background daemon when needed. The daemon's own output is in `$KPM_ROOT/run/daemon.log` and the demo worker writes to `$KPM_ROOT/logs/demo.log`.
+Look for `RUNNING` in the process list and `hello-kpm` in the logs. The first start launches a background daemon if needed. To keep the demo for inspection, omit the `trap` line and print `$KPM_ROOT` inside the subshell. Use that root for subsequent commands, including `kpm shutdown`.
 
 ## Use cases
 
@@ -160,6 +172,12 @@ At 1,000 workers, scheduled-to-response P99 was 15.04 ms. macOS uses one queue d
 ### Logging under pressure
 
 In four six-second trials with ten writers, the offered rates were 0.1, 2 and 10 MB/s, plus a 2 → 20 → 2 MB/s burst. The harness captured all emitted records by following file rotations. kpm served all 1,200 roster requests per trial and returned an exact 900 kB log reply to a slow reader. In the 10 MB/s trial, decoded roster P95 was 1.65 ms and daemon CPU was 35.33% of one core.
+
+### Log allocation on main
+
+Each queued write stores the path once, immediately after the payload. For a 128-byte payload and a 64-byte path on macOS arm64, the allocation fell from 1,176 to 217 bytes (81.5%). This measures one allocation. Savings vary with path length and platform.
+
+A separate 30-second run with 100 workers and 20 status clients produced 5,797 samples. Status P95 was 1.65 ms, loop P99 was 20 ms and RSS grew by 32 KiB. File descriptors started and ended at 206, with zero log disk errors. See the [regression test](tests/log_queue.c) and [load test](tests/load.py).
 
 ### Soak comparison with OxMgr
 
@@ -328,6 +346,17 @@ For a rollback, shut down the current daemon and point `PREFIX/bin/kpm` back to 
 
 For troubleshooting, run `doctor`, check `run/daemon.log`, and inspect `--json info TARGET`. If `reload` reports `busy`, stop the workers before reloading. If a bind fails, check the configured address and port or use `port = 0` for an isolated instance.
 
+## Troubleshooting
+
+Run these commands with the same `KPM_ROOT` as the affected instance.
+
+| Symptom | First checks |
+| --- | --- |
+| The CLI cannot find the daemon | Run `kpm doctor` and check `$KPM_ROOT/run/daemon.log`. |
+| A worker stays in `BACKOFF` or reaches `FATAL` | Run `kpm info NAME` and `kpm logs NAME --tail 50`. Check the command, dependencies and exit code. |
+| Disk logs are incomplete | Compare two `kpm --json status` snapshots. Rising `log_queue_rejected_bytes` indicates rejected payloads. Rising `log_disk_errors` indicates failed writes. Check disk capacity and permissions. |
+| A saved change has no effect | Run `kpm check` and restart the affected program with `kpm restart NAME` when an interruption is acceptable. |
+
 ## Development and tests
 
 ### Project layout
@@ -370,8 +399,17 @@ The release suite runs `check.k`, the installer suite and the focused daemon tes
 
 ## Log queue verification
 
-Queued writes share a 4 MiB allocation budget, including the write in progress. Each allocation stores the header, payload and actual path with its terminator. Run `python3 verification/verify.py` to check the queue model and allocation arithmetic. The [verification report](verification/README.md) lists prerequisites, bounds and regression tests.
+Queued and in-flight writes share a 4 MiB budget. Each allocation includes the header, payload, path and terminating byte. Run the frozen checks from the repository root with Git history available.
+
+```sh
+python3 verification/verify.py
+```
+
+- **TLC** checked capacity, accounting, FIFO order and completion counts across two finite models with 203 and 2,922 distinct states.
+- **CBMC** verified allocation arithmetic for all 64-bit input values under the LP64 layout with `PATH_MAX` set to 1,024 and 4,096. Both checks reached all nine coverage goals.
+
+The checks cover the queue model and size calculation. Disk durability and thread scheduling fairness remain outside their scope. See the [Chinese report](verification/README.md) for prerequisites and limits, or inspect the [results](verification/results.txt) and [model](specs/tla/Queue.tla).
 
 ## License
 
-[MIT](LICENSE).
+kpm is released under the [MIT License](LICENSE). Vendored code retains its own notices for [Cordis](vendor/cordis/LICENSE) and [K](vendor/klang/LICENSE), including the [Apache license text](vendor/klang/LICENSE-APACHE).
