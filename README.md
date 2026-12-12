@@ -368,6 +368,10 @@ The load test runs 100 workers, including 10 log writers, and 20 status clients.
 
 The release suite runs `check.k`, the installer suite and the focused daemon tests on macOS arm64, Linux arm64 and Linux x86_64 under WSL 2. The macOS bundle targets macOS 13 and was tested on macOS 27.2.1. The Linux bundles require glibc symbols through 2.34 and were tested with glibc 2.35 and 2.39. The Intel macOS installer path is covered by the fixture suite.
 
+## Log queue verification
+
+Queued writes share a 4 MiB allocation budget, including the write in progress. Each allocation stores the header, payload and actual path with its terminator. Run `python3 verification/verify.py` to check the queue model and allocation arithmetic. The [verification report](verification/README.md) lists prerequisites, bounds and regression tests.
+
 ## License
 
 [MIT](LICENSE).

@@ -1,0 +1,26 @@
+ANCHORS OK
+FROZEN OK
+states: 338 generated, 203 distinct, 0 left on queue, depth 10
+actions (times enabled): Done=60 Finish=122 Submit=94 Take=61
+VERDICT: PASS
+reason: 203 distinct states, every action enabled, checks hold: Capacity Accounting FIFO Processed
+FROZEN OK
+states: 5320 generated, 2922 distinct, 0 left on queue, depth 13
+actions (times enabled): Done=816 Finish=1898 Submit=1656 Take=949
+VERDICT: PASS
+reason: 2922 distinct states, every action enabled, checks hold: Capacity Accounting FIFO Processed
+reason: Invariant Capacity is violated.
+mutant: Queue.tla:23 '<= Budget' -> '<= Budget + 1' : VIOLATION
+reason: Invariant Accounting is violated.
+mutant: Queue.tla:41 'used - Head(active)[2]' -> 'used' : VIOLATION
+reason: Invariant FIFO is violated.
+mutant: Queue.tla:24 'Append(queue, item)' -> '<<item>> \o queue' : VIOLATION
+reason: Invariant Processed is violated.
+mutant: Queue.tla:40 'count + 1' -> 'count + (IF ok THEN 1 ELSE 0)' : VIOLATION
+escape hatches: 0
+FROZEN  verification/bmc-rules.md  731606f85bd4998c0917787e5b5e844c2a82923cdc14f7faa3ae02967f05d3ed
+VERIFIED       harness (covers 9/9 reached)
+mutant: .bmc/allocation.h:13 'cost <=' -> 'cost <'  CAUGHT
+VERIFIED       harness (covers 9/9 reached)
+mutant: .bmc/allocation.h:13 'cost <=' -> 'cost <'  CAUGHT
+0 new escape hatch(es) since e6bfdf0e7fb992277c71be16479b76b5ba568ebe

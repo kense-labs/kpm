@@ -368,6 +368,10 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 
 发行验证在 macOS arm64、Linux arm64 及 WSL 2 的 Linux x86_64 上运行 `check.k`、安装器和守护进程专项测试。macOS 发行包的部署目标为 macOS 13，实测环境为 macOS 27.2.1。Linux 发行包所需的最高 glibc 符号版本为 2.34，实测覆盖 glibc 2.35 和 2.39。Intel macOS 的安装分支由安装器用例覆盖。
 
+## 日志队列验证
+
+排队中和正在写入的日志共用 4 MiB 分配预算。每条日志按头部、内容、实际路径和路径终止符的总长度分配内存。运行 `python3 verification/verify.py` 可检查队列模型和分配计算。工具依赖、验证边界和回归测试见[验证报告](verification/README.md)。
+
 ## 许可证
 
 [MIT](LICENSE)。

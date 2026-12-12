@@ -1,0 +1,13 @@
+# model-check-design freeze: spec=Queue.tla config=Queue.cfg at 2026-12-12T04:17Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 6e1c442920a54a768b4747d2abcc719fd31bf0a529623eb27e3a5bbbe205109c Capacity
+inv 149b20b96ab2eb3aae5470478d3d64285d6fa1be4081cd93837aa71f398190d3 Accounting
+inv 11474768ed3f0512199f26e84e9381ae34c1691453ea69de8e968e7954064b26 FIFO
+inv 77a437785f24ab2f9bef6678e1bad33b94ab2c343b5f74c504d3dcdb9f5a3d8d Processed
+const Attempts 3
+const Budget 2
+action Done
+action Finish
+action Submit
+action Take
+deadlock on
