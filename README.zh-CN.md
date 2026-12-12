@@ -1,6 +1,6 @@
 # kpm
 
-[English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
+[English](README.md) · 简体中文 · [MIT 许可证](LICENSE) · [GitHub Actions](https://github.com/kense-labs/kpm/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kpm/releases/latest)
 
 [<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-zh-light.svg" alt="使用 K 语言编写（.k）" height="28"></picture>](https://github.com/kense-labs/klang)
 
@@ -10,7 +10,7 @@ kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux �
 
 ## 安装
 
-### 安装 v0.2.2 发行版
+### 安装 v0.2.3 发行版
 
 在任意目录复制执行下面的命令。安装脚本下载成功后才会运行。
 
@@ -25,7 +25,7 @@ kpm 是用 [K](https://github.com/kense-labs/klang) 编写的 macOS 和 Linux �
 )
 ```
 
-独立安装脚本在 **macOS arm64**（macOS 13 或更高版本）、**Linux arm64**（glibc 2.34 或更高版本）和 **Linux x86_64**（glibc 2.34 或更高版本）上使用固定的 v0.2.2 二进制包。二进制安装需要 `curl`、`tar`，以及 `shasum` 或 `sha256sum`。Windows 用户可以在 WSL 2 中的 glibc Linux 发行版里运行安装命令。 [发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
+独立安装脚本在 **macOS arm64**（macOS 13.3 或更高版本）、**Linux arm64**（glibc 2.38 或更高版本）和 **Linux x86_64**（glibc 2.34 或更高版本）上使用固定的 v0.2.3 二进制包。二进制安装需要 `curl`、`tar`，以及 `shasum` 或 `sha256sum`。Windows 用户可以在 WSL 2 中的 glibc Linux 发行版里运行安装命令。 [发行包](https://github.com/kense-labs/kpm/releases/tag/v0.2.3)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -38,7 +38,7 @@ kpm version
 
 ### 构建 main 分支的当前版本
 
-要试用下文介绍的日志队列优化，请从仓库源码构建。上方独立安装脚本使用固定发行版。在 Intel Mac 上或显式设置 `KPM_K` 时，独立脚本会编译固定发行版的源码。源码构建需要 Git 和 C 编译器。默认会下载 K v0.2.2，也可以设置 `KPM_K` 指向兼容的本地编译器。
+上方独立安装脚本使用固定发行版。在 Intel Mac 上或显式设置 `KPM_K` 时，独立脚本会编译固定发行版的源码。源码构建需要 Git 和 C 编译器。默认会下载 K v0.2.2，也可以设置 `KPM_K` 指向兼容的本地编译器。
 
 ```sh
 git clone --branch main https://github.com/kense-labs/kpm.git
@@ -395,7 +395,7 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 
 负载测试运行 100 个实例，其中 10 个持续写日志，另有 20 个并发状态查询客户端。验收线为查询 P95 ≤ 200 ms、监督循环 P99 ≤ 250 ms、RSS 波动 ≤ 8 MiB、文件描述符恢复至接近基线，且日志磁盘错误为 0。
 
-发行验证在 macOS arm64、Linux arm64 及 WSL 2 的 Linux x86_64 上运行 `check.k`、安装器和守护进程专项测试。macOS 发行包的部署目标为 macOS 13，实测环境为 macOS 27.2.1。Linux 发行包所需的最高 glibc 符号版本为 2.34，实测覆盖 glibc 2.35 和 2.39。Intel macOS 的安装分支由安装器用例覆盖。
+GitHub Actions 在三个原生平台上编译带进程事件补丁的 K 编译器，运行运行时测试、模块边界检查、日志队列回归测试和 `check.k`。独立安装脚本固定发行标签、源码提交和三个压缩包的 SHA-256 值。
 
 ## 日志队列验证
 
@@ -409,6 +409,10 @@ python3 verification/verify.py
 - **CBMC** 在 LP64 布局下分别使用 1,024 和 4,096 两种 `PATH_MAX` 上限，验证分配函数的全部 64 位输入范围。两次检查均达到全部 9 个覆盖目标。
 
 验证范围限于日志队列模型和分配计算，未覆盖磁盘持久性或线程调度公平性。工具依赖和验证边界见[验证报告](verification/README.md)，也可直接查看[运行记录](verification/results.txt)和[模型源码](specs/tla/Queue.tla)。
+
+## 发布流程
+
+在 GitHub Actions 的 **Release** 工作流中，默认手动运行只构建并测试三个平台的压缩包。发布前先更新 `src/kpm_core.k` 中的版本号，合入 `main`，再从 `main` 运行工作流并勾选 `publish`。也可以推送与程序版本一致的 `vX.Y.Z` 标签。三个平台全部通过后，工作流会上传压缩包和 `SHA256SUMS` 并公开发行版。发布后，核对校验清单和标签指向的提交，再更新 `main` 中 `install.sh` 的版本、提交和三个 `bundle_digest`。
 
 ## 许可证
 

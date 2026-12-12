@@ -29,7 +29,7 @@ select_platform() {
     case "$(uname -s):$(uname -m)" in
         Darwin:arm64)
             release_platform=macos-arm64
-            bundle_digest=0e8ec83e9aba5be2fc02846bdcfff2bd364ec5801c2b17825b104968dd7a3634
+            bundle_digest=b62453b4325d9548f04d5e28dc42c9147548a52adab02119a7bbf5ae24f39723
             k_platform=macos-arm64-core
             k_digest=579eb2c8ac3d0a633ad35a98fbcbe609e9d3b7a084c429e123a91bd7f8fdd0eb
             ;;
@@ -39,13 +39,13 @@ select_platform() {
             ;;
         Linux:aarch64|Linux:arm64)
             release_platform=linux-arm64
-            bundle_digest=acb926b5603526e2d824bac0363e322c4bd717f0559d41711a079a2a7c4d4c29
+            bundle_digest=75be1215a4d6f8114b1766e373b06f8afedc976ba560a403b64b9144a459724c
             k_platform=linux-arm64-cloud
             k_digest=320a00bc9538391ffd5c172a93d6a0b31e44a53dc9fc7e62c165b9579205fd52
             ;;
         Linux:x86_64)
             release_platform=linux-x64
-            bundle_digest=057da47ed475a0b1e1b19fc0081e77976d7a17a76564d5f22ddd6b13c241aec7
+            bundle_digest=1e2842864be5dc4917053d6644d426a9affc17b99487431223eb4469636950ea
             k_platform=linux-x64
             k_digest=6874295230169da47a1fbc89c8732473632229b35b23630b8aecf7e2817461a4
             ;;
@@ -201,8 +201,8 @@ case "$prefix" in
     /*) ;;
     *) prefix="$PWD/$prefix" ;;
 esac
-kpm_version=v0.2.2
-kpm_commit=46b82b62e7ae93f028590cbfac95ce8c8bb09352
+kpm_version=v0.2.3
+kpm_commit=cda580c1e61672d73bfb1019b4f21221712f01f0
 select_platform
 source_dir=
 if [ -f "$0" ]; then

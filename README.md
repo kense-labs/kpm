@@ -1,6 +1,6 @@
 # kpm
 
-English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
+English · [简体中文](README.zh-CN.md) · [MIT License](LICENSE) · [GitHub Actions](https://github.com/kense-labs/kpm/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kpm/releases/latest)
 
 [<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-dark.svg"><img src="https://raw.githubusercontent.com/kense-labs/klang/ad64ed9f26e07003457a73787f367782e673134b/docs/logo/badge-k-language-light.svg" alt="Written in K (.k)" height="28"></picture>](https://github.com/kense-labs/klang)
 
@@ -10,7 +10,7 @@ kpm is a process supervisor for macOS and Linux, written in [K](https://github.c
 
 ## Install
 
-### Install the v0.2.2 release
+### Install the v0.2.3 release
 
 Run this block from any directory. It downloads the installer before executing it, so a failed script download stops the command.
 
@@ -25,7 +25,7 @@ Run this block from any directory. It downloads the installer before executing i
 )
 ```
 
-The standalone installer uses the pinned v0.2.2 binary bundle on **macOS arm64** (macOS 13+), **Linux arm64** (glibc 2.34+) and **Linux x86_64** (glibc 2.34+). The binary install requires `curl`, `tar` and `shasum` or `sha256sum`. On Windows, run the installer inside a glibc-based Linux distribution under WSL 2. [Release bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.2)
+The standalone installer uses the pinned v0.2.3 binary bundle on **macOS arm64** (macOS 13.3+), **Linux arm64** (glibc 2.38+) and **Linux x86_64** (glibc 2.34+). The binary install requires `curl`, `tar` and `shasum` or `sha256sum`. On Windows, run the installer inside a glibc-based Linux distribution under WSL 2. [Release bundles](https://github.com/kense-labs/kpm/releases/tag/v0.2.3)
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -38,7 +38,7 @@ The bundles use kqueue on macOS and epoll with pidfd on Linux when available to 
 
 ### Build the current main branch
 
-Use a checkout to try the compact log queue described below. The standalone installer above selects the pinned release. On Intel macOS or with an explicit `KPM_K`, the standalone installer builds the pinned source release. Source builds need Git and a C compiler. The build downloads K v0.2.2 unless you set `KPM_K` to a compatible local compiler.
+The standalone installer above selects the pinned release. On Intel macOS or with an explicit `KPM_K`, the standalone installer builds the pinned source release. Source builds need Git and a C compiler. The build downloads K v0.2.2 unless you set `KPM_K` to a compatible local compiler.
 
 ```sh
 git clone --branch main https://github.com/kense-labs/kpm.git
@@ -395,7 +395,7 @@ python3 tests/load.py "$HOME/.local/bin/kpm" --seconds 3600
 
 The load test runs 100 workers, including 10 log writers, and 20 status clients. Its acceptance targets are status P95 ≤ 200 ms, supervision loop P99 ≤ 250 ms, and RSS variation ≤ 8 MiB, with file descriptors returning near baseline and zero log disk errors.
 
-The release suite runs `check.k`, the installer suite and the focused daemon tests on macOS arm64, Linux arm64 and Linux x86_64 under WSL 2. The macOS bundle targets macOS 13 and was tested on macOS 27.2.1. The Linux bundles require glibc symbols through 2.34 and were tested with glibc 2.35 and 2.39. The Intel macOS installer path is covered by the fixture suite.
+GitHub Actions builds the patched K compiler on each native platform and runs the runtime tests, module boundary checks, log queue regression and `check.k`. The standalone installer pins the release tag, source commit and SHA-256 digest for each archive.
 
 ## Log queue verification
 
@@ -409,6 +409,10 @@ python3 verification/verify.py
 - **CBMC** verified allocation arithmetic for all 64-bit input values under the LP64 layout with `PATH_MAX` set to 1,024 and 4,096. Both checks reached all nine coverage goals.
 
 The checks cover the queue model and size calculation. Disk durability and thread scheduling fairness remain outside their scope. See the [Chinese report](verification/README.md) for prerequisites and limits, or inspect the [results](verification/results.txt) and [model](specs/tla/Queue.tla).
+
+## Publishing
+
+A manual run of the **Release** workflow builds and tests all three archives by default. To publish, update the version in `src/kpm_core.k`, merge to `main`, then run the workflow on `main` with `publish` enabled. Pushing a matching `vX.Y.Z` tag also triggers publication. Once all three builds pass, the workflow uploads the archives and `SHA256SUMS` and publishes the release. After publication, verify the checksums and tagged commit before updating the version, commit and three `bundle_digest` values in `install.sh` on `main`.
 
 ## License
 
