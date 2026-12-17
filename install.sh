@@ -31,23 +31,23 @@ select_platform() {
             release_platform=macos-arm64
             bundle_digest=b62453b4325d9548f04d5e28dc42c9147548a52adab02119a7bbf5ae24f39723
             k_platform=macos-arm64-core
-            k_digest=579eb2c8ac3d0a633ad35a98fbcbe609e9d3b7a084c429e123a91bd7f8fdd0eb
+            k_digest=006050e44d5a1a729a3da52ae12bd4560f5e88c4573c25bb13040137d58b088e
             ;;
         Darwin:x86_64)
             k_platform=macos-x64
-            k_digest=a0a6ddc6074ef9963966cd37dff9ffc320a683b12ec6b246c0fd023aab326ea4
+            k_digest=16290923521997a3e357069acb1d10ba469565ac8fc3804ed6edfdc4f2d17663
             ;;
         Linux:aarch64|Linux:arm64)
             release_platform=linux-arm64
             bundle_digest=75be1215a4d6f8114b1766e373b06f8afedc976ba560a403b64b9144a459724c
             k_platform=linux-arm64-cloud
-            k_digest=320a00bc9538391ffd5c172a93d6a0b31e44a53dc9fc7e62c165b9579205fd52
+            k_digest=38e0f7b5dd0f8082669fb24554feb8126c6d2d0b2c710ee6ce81057417db9c0c
             ;;
         Linux:x86_64)
             release_platform=linux-x64
             bundle_digest=1e2842864be5dc4917053d6644d426a9affc17b99487431223eb4469636950ea
             k_platform=linux-x64
-            k_digest=6874295230169da47a1fbc89c8732473632229b35b23630b8aecf7e2817461a4
+            k_digest=e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec
             ;;
         *) fail "supported platforms are macOS and Linux on arm64 or x86_64" ;;
     esac
@@ -138,7 +138,7 @@ download_source() {
 
 download_k() {
     prepare_download_dir
-    k_version=v0.2.2
+    k_version=v0.8.3
     k_release="klang-$k_version-$k_platform"
     k_archive="$download_dir/$k_release.tar.gz"
     printf 'Downloading K %s for %s\n' "$k_version" "$k_platform"

@@ -18,14 +18,14 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[1]
-RELEASE = "klang-v0.2.2-" + {
+RELEASE = "klang-v0.8.3-" + {
     ("Darwin", "arm64"): "macos-arm64-core",
     ("Darwin", "x86_64"): "macos-x64",
     ("Linux", "aarch64"): "linux-arm64-cloud",
     ("Linux", "arm64"): "linux-arm64-cloud",
     ("Linux", "x86_64"): "linux-x64",
 }[(platform.system(), platform.machine())]
-ORIGIN = f"/kense-labs/klang/releases/download/v0.2.2/{RELEASE}.tar.gz"
+ORIGIN = f"/kense-labs/klang/releases/download/v0.8.3/{RELEASE}.tar.gz"
 KPM_RELEASE = re.search(r"^kpm_version=(v[0-9.]+)$",
                         (REPO / "install.sh").read_text(), re.MULTILINE).group(1)
 BUNDLE = f"kpm-{KPM_RELEASE}-macos-arm64"
@@ -366,7 +366,7 @@ class InstallTest(unittest.TestCase):
         script, commit = self.prepare_source_fallback()
         self.env.pop("KPM_K")
         self.fake_command("uname", "#!/bin/sh\ncase $1 in -s) echo Darwin;; -m) echo x86_64;; esac\n")
-        release = "klang-v0.2.2-macos-x64"
+        release = "klang-v0.8.3-macos-x64"
         archive = self.root / f"{release}.tar.gz"
         with tarfile.open(archive, "w:gz") as compressed:
             compressed.add(self.root / RELEASE, arcname=release)
@@ -374,7 +374,7 @@ class InstallTest(unittest.TestCase):
         script = re.sub(r"\bkpm_commit=[0-9a-f]{40}", f"kpm_commit={commit}", script)
         script = re.sub(r"\bk_digest=[0-9a-f]{64}", f"k_digest={sha256(payload).hexdigest()}", script)
         result, offsets = self.install_with_archive(
-            payload, ["complete"], f"/kense-labs/klang/releases/download/v0.2.2/{release}.tar.gz",
+            payload, ["complete"], f"/kense-labs/klang/releases/download/v0.8.3/{release}.tar.gz",
             script=script)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(offsets, [0])

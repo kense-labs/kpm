@@ -34,11 +34,11 @@ kpm version
 
 The default prefix is `~/.local`. To change it, append `--prefix DIR` to the final `sh` command. The installer resumes interrupted archive downloads when the server supports byte ranges, verifies SHA-256, and switches `PREFIX/bin/kpm` only after kpm and both helpers are ready. It keeps previous bundles under `PREFIX/libexec/kpm`.
 
-The bundles use kqueue on macOS and epoll with pidfd on Linux when available to the daemon. `kpm --json status` reports the active backend in `process_events`, the log queue allocation high-water mark in `log_queue_high_water_bytes`, and the total rejected log payload bytes in `log_queue_rejected_bytes`. Source builds with the stock K compiler use periodic process polling. To force that mode in a bundled build, set `KPM_PROCESS_POLL=1` before launching the daemon. The runtime patch archive includes the pinned K commit, license notices and build instructions. [K process events source](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
+Builds with stock K v0.8.3 use periodic process polling. The previously published v0.2.2 bundles use kqueue on macOS and epoll with pidfd on Linux when available to the daemon. `kpm --json status` reports the active backend in `process_events`, the log queue allocation high-water mark in `log_queue_high_water_bytes`, and the total rejected log payload bytes in `log_queue_rejected_bytes`. Source builds with the stock K compiler use periodic process polling. To force that mode in a bundled build, set `KPM_PROCESS_POLL=1` before launching the daemon. The runtime patch archive includes the pinned K commit, license notices and build instructions. [K process events source](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
 ### Build the current main branch
 
-The standalone installer above selects the pinned release. On Intel macOS or with an explicit `KPM_K`, the standalone installer builds the pinned source release. Source builds need Git and a C compiler. The build downloads K v0.2.2 unless you set `KPM_K` to a compatible local compiler.
+The standalone installer above selects the pinned release. On Intel macOS or with an explicit `KPM_K`, the standalone installer builds the pinned source release. Source builds need Git and a C compiler. The build downloads K v0.8.3 unless you set `KPM_K` to a compatible local compiler.
 
 ```sh
 git clone --branch main https://github.com/kense-labs/kpm.git

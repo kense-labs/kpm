@@ -2,18 +2,19 @@
 set -euo pipefail
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# Preserve the process-event backend of the previous release.
-patch=klang-v0.2.2-proc-events-source
-curl -fsSL --retry 3 "https://github.com/kense-labs/kpm/releases/download/v0.2.2/$patch.tar.gz" -o "$work/patch.tar.gz"
-echo "5543279aebb3d1b6f246c7b3a92fcc1e1ce18f08ad7441db7a1b61e5bed55473  $work/patch.tar.gz" | shasum -a 256 -c -
-tar xzf "$work/patch.tar.gz" -C "$work"
-git clone --depth 1 --branch v0.2.2 https://github.com/kense-labs/klang.git "$work/src"
-test "$(git -C "$work/src" rev-parse HEAD)" = b0e49d05b0fae5413ca2f50b17c1ddf668e0de55
-git -C "$work/src" apply "$work/$patch/klang-v0.2.2-proc-events.patch"
-cmake -S "$work/src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DK_VERSION=v0.2.2-proc-events -DK_BUILD_LSP_TESTS=ON
-cmake --build "$work/build" --target k k_runtime_unit_test --parallel 2
-K_REQUIRE_PROC_EVENT_TEST=1 "$work/build/k_runtime_unit_test"
-export KPM_K="$work/build/k" K_STDLIB="$work/src/stdlib"
+# Use the same verified stock compiler as source installs.
+case "$PLATFORM" in
+  macos-arm64) target=macos-arm64-core; digest=006050e44d5a1a729a3da52ae12bd4560f5e88c4573c25bb13040137d58b088e ;;
+  linux-x64) target=linux-x64; digest=e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec ;;
+  linux-arm64) target=linux-arm64-cloud; digest=38e0f7b5dd0f8082669fb24554feb8126c6d2d0b2c710ee6ce81057417db9c0c ;;
+  *) exit 1 ;;
+esac
+compiler=klang-v0.8.3-$target
+curl -fsSL --retry 3 "https://github.com/kense-labs/klang/releases/download/v0.8.3/$compiler.tar.gz" -o "$work/k.tar.gz"
+echo "$digest  $work/k.tar.gz" | shasum -a 256 -c -
+tar xzf "$work/k.tar.gz" -C "$work"
+export KPM_K="$work/$compiler/k" K_STDLIB="$work/$compiler/stdlib"
+"$KPM_K" version
 ./install.sh --prefix "$work/install"
 export KPM_BIN="$work/install/bin/kpm"
 python3 tests/architecture.py

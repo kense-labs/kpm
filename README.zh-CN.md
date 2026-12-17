@@ -34,11 +34,11 @@ kpm version
 
 默认安装到 `~/.local`。如需指定位置，在最后一条 `sh` 命令后加上 `--prefix DIR`。服务器支持字节范围请求时，安装器可以续传归档。通过 SHA-256 校验且 kpm 和两个辅助程序全部就绪后，才会切换 `PREFIX/bin/kpm`。之前的安装保留在 `PREFIX/libexec/kpm`。
 
-发行包在 macOS 使用 kqueue，在 Linux 上使用 epoll 和守护进程可用的 pidfd。`kpm --json status` 中的 `process_events` 表示当前事件后端是否启用，`log_queue_high_water_bytes` 表示日志队列占用的峰值字节数，`log_queue_rejected_bytes` 表示队列累计拒收的日志内容字节数。用原版 K 编译器构建时采用周期性进程轮询。发行包也可在启动守护进程前设置 `KPM_PROCESS_POLL=1` 强制轮询。运行时补丁归档包含固定的 K 提交、许可证和重建方法。 [K 进程事件源码](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
+基于官方 K v0.8.3 构建时使用定期进程轮询。此前的 v0.2.2 发行包在 macOS 使用 kqueue，在 Linux 上使用 epoll 和守护进程可用的 pidfd。`kpm --json status` 中的 `process_events` 表示当前事件后端是否启用，`log_queue_high_water_bytes` 表示日志队列占用的峰值字节数，`log_queue_rejected_bytes` 表示队列累计拒收的日志内容字节数。用原版 K 编译器构建时采用周期性进程轮询。发行包也可在启动守护进程前设置 `KPM_PROCESS_POLL=1` 强制轮询。运行时补丁归档包含固定的 K 提交、许可证和重建方法。 [K 进程事件源码](https://github.com/kense-labs/kpm/releases/download/v0.2.2/klang-v0.2.2-proc-events-source.tar.gz)
 
 ### 构建 main 分支的当前版本
 
-上方独立安装脚本使用固定发行版。在 Intel Mac 上或显式设置 `KPM_K` 时，独立脚本会编译固定发行版的源码。源码构建需要 Git 和 C 编译器。默认会下载 K v0.2.2，也可以设置 `KPM_K` 指向兼容的本地编译器。
+上方独立安装脚本使用固定发行版。在 Intel Mac 上或显式设置 `KPM_K` 时，独立脚本会编译固定发行版的源码。源码构建需要 Git 和 C 编译器。默认会下载 K v0.8.3，也可以设置 `KPM_K` 指向兼容的本地编译器。
 
 ```sh
 git clone --branch main https://github.com/kense-labs/kpm.git
